@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Dict
 
 from eva.brain.specs import ArgSpec, CapabilitySpec
+from eva.capabilities.site_search import site_list_for_prompt
 
 
 def web_specs() -> Dict[str, CapabilitySpec]:
@@ -24,6 +25,15 @@ def web_specs() -> Dict[str, CapabilitySpec]:
             description="Search the web in the browser for some words",
             args={"query": ArgSpec(type="str", max_len=200, allow_special=True,
                                    description="the words to search for")},
+        ),
+        CapabilitySpec(
+            name="site_search",
+            description=f"Search inside a specific site. Available sites: {site_list_for_prompt()}",
+            args={
+                "site": ArgSpec(type="str", max_len=60, description="the site name, e.g. youtube, amazon, maps"),
+                "query": ArgSpec(type="str", max_len=200, allow_special=True,
+                                 description="the words to search for inside the site"),
+            },
         ),
     ]
     return {s.name: s for s in specs}

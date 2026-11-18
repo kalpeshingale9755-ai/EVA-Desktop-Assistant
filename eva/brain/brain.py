@@ -8,14 +8,13 @@ never from the PySide6 UI thread, or the window will freeze.
 """
 from __future__ import annotations
 
-from collections import deque
-from typing import Deque, Dict, Optional
+from typing import Dict, Optional
 
 from eva.common.logging_setup import get_logger
 from .brain_settings import BrainSettings
 from .brain_types import BrainResult, BrainStatus
 from .gateway import (BaseGateway, GatewayBadResponse, GatewayRateLimited,
-                      GatewayTimeout, GatewayUnavailable, GatewayError, make_gateway)
+                      GatewayTimeout, GatewayUnavailable, GatewayError, make_gateway, with_history)
 from .interpreter import InterpretError, interpret
 from .prompts import build_system_prompt
 from .specs import CapabilitySpec, default_specs
@@ -35,17 +34,20 @@ _SAY = {
 class Brain:
     def __init__(self, settings: Optional[BrainSettings] = None,
                  gateway: Optional[BaseGateway] = None,
-                 specs: Optional[Dict[str, CapabilitySpec]] = None):
+                 specs: Optional[Dict[str, CapabilitySpec]] = None,
+                 history=None):
         self.settings = settings or BrainSettings.from_env()
         self.specs = specs if specs is not None else default_specs()
         self._gateway = gateway
-        self._history: Deque[tuple] = deque(maxlen=self.settings.history_turns * 2)
+        self._history = history
 
     # -- public -----------------------------------------------------------
     def clear_history(self) -> None:
-        self._history.clear()
+        if self._history is not None:
+            self._history.end_session()
 
-    def think(self, text: str, mode: str = "COMMAND_MODE") -> BrainResult:
+    def think(self, text: str, mode: str = "COMMAND_MODE", history=None,
+              current_text: Optional[str] = None) -> BrainResult:
         text = (text or "").strip()[: self.settings.max_input_chars]
         if not text:
             return BrainResult(BrainStatus.REJECTED, reply=_SAY[BrainStatus.REJECTED], detail="empty input")
@@ -55,9 +57,15 @@ class Brain:
         try:
             if self._gateway is None:
                 self._gateway = make_gateway(self.settings)
-            use_history = mode == "CONVERSATION_MODE"
-            messages = (list(self._history) if use_history else []) + [("user", text)]
-            raw = self._gateway.generate(build_system_prompt(self.specs, mode), messages)
+            active_history = history if history is not None else self._history
+            user_msg = ((current_text if current_text is not None else text) or "").strip()[: self.settings.max_input_chars] or text
+            system_prompt, messages = with_history(
+                build_system_prompt(self.specs, mode),
+                user_msg,
+                active_history,
+                logger=log,
+            )
+            raw = self._gateway.generate(system_prompt, messages)
             kind, reply, proposal = interpret(raw, self.specs, self.settings.min_confidence)
         except GatewayRateLimited as exc:
             return self._fail(BrainStatus.RATE_LIMITED, str(exc))
@@ -74,10 +82,6 @@ class Brain:
         except Exception as exc:  # never let the Brain crash EVA
             log.exception("unexpected brain error")
             return self._fail(BrainStatus.ERROR, f"unexpected: {type(exc).__name__}")
-
-        if mode == "CONVERSATION_MODE" and kind == "chat":
-            self._history.append(("user", text))
-            self._history.append(("model", reply))
 
         log.info("brain ok kind=%s capability=%s", kind, proposal.capability if proposal else None)
         return BrainResult(BrainStatus.OK, kind=kind, reply=reply, proposal=proposal)

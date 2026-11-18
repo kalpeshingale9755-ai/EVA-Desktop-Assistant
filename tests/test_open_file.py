@@ -414,7 +414,7 @@ class CoreIntegrationTests(Tmp):
         register_default_capabilities(reg, probe=probe, app_settings=AppSettings(data_dir=str(self.base / "data")),
                                       file_settings=settings_for(self.base), refresh_apps=False)
         self.assertEqual(reg.names(), ["open_app", "open_file", "close_app", "open_url", "web_search",
-                                       "tell_time", "tell_date", "battery_status",
+                                       "site_search", "tell_time", "tell_date", "battery_status",
                                        "volume_up", "volume_down", "volume_mute", "take_screenshot"])
         file_cap = [c for c in reg._capabilities if c.name == "open_file"][0]
         file_cap._index.refresh()

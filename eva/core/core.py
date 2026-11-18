@@ -10,13 +10,15 @@ It never raises: whatever happens, the caller gets a CoreResult with a sentence 
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable
 
 from eva.brain import ArgSpec, Brain, BrainResult, BrainSettings, CapabilitySpec
-from eva.brain.gateway import make_gateway
+from eva.brain.brain_settings import load_env_file
+from eva.brain.gateway import GatewayUnavailable, make_gateway
 from eva.common.logging_setup import get_logger
 from eva.common.types import InterfaceState, Mode, TaskOutcome
 from eva.core.capability import Capability, CapabilityResult
@@ -31,7 +33,15 @@ from eva.capabilities.quick_actions import (
     volume_mute,
     volume_up,
 )
+from eva.capabilities.site_search import parse_site_search
 from eva.core.settings import CoreSettings
+from eva.memory.habit_commands import HabitAssistant
+from eva.memory.habits import HabitTracker
+from eva.memory.memory_chat import MemoryChat
+from eva.memory.memory_store_v2 import MemoryStoreV2
+from eva.memory.session_history import SessionHistory
+from eva.memory.short_term import ShortTermContext
+from eva.memory.typed_memory_assistant import TypedMemoryAssistant
 from eva.planner import (
     PlanOutcome,
     PlanResult,
@@ -44,10 +54,41 @@ from eva.planner import (
 )
 from eva.planner.local_quick import parse_quick_command
 from eva.planner.quick_specs import quick_specs
+from eva.safety.recovery import run_with_recovery, spoken_message
+from eva.safety.verifier import Verification, verify
 from eva.understanding.request import InputSource, RequestObject
 
 log = get_logger("eva.core")
 _DEFAULT = object()
+
+SAFE_TO_RETRY = {
+    "screenshot", "take_screenshot",
+    "open_url", "web_search", "site_search",
+    "set_volume", "volume_up", "volume_down", "volume_mute",
+    "get_time", "tell_time", "clock",
+    "get_date", "tell_date",
+    "get_battery", "battery_status",
+}
+
+NO_RETRY_CAPABILITIES = {"open_app", "open_file", "close_app"}
+
+ACTION_NAMES = {
+    "take_screenshot": "the screenshot",
+    "screenshot": "the screenshot",
+    "open_app": "opening the app",
+    "close_app": "closing the app",
+    "open_file": "opening the file",
+    "open_url": "opening the website",
+    "web_search": "the web search",
+    "site_search": "the search",
+    "set_volume": "setting the volume",
+    "volume_up": "raising the volume",
+    "volume_down": "lowering the volume",
+    "volume_mute": "muting the sound",
+    "tell_time": "telling the time",
+    "tell_date": "telling the date",
+    "battery_status": "checking the battery",
+}
 
 
 def default_core_specs() -> dict[str, CapabilitySpec]:
@@ -86,6 +127,15 @@ def build_specs_from_registry(registry: CapabilityRegistry | None) -> dict[str, 
             name="open_file",
             description="Open a file by its name",
             args={"name": ArgSpec(max_len=120, description="file name, e.g. notes.txt")},
+        )
+    if "site_search" in names:
+        specs["site_search"] = CapabilitySpec(
+            name="site_search",
+            description="Search inside a specific site (YouTube, Maps, Amazon, Wikipedia, Spotify, etc.)",
+            args={
+                "site": ArgSpec(type="str", max_len=60, description="the site name, e.g. youtube, amazon, maps"),
+                "query": ArgSpec(type="str", max_len=200, allow_special=True, description="the words to search for"),
+            },
         )
     return specs
 
@@ -128,6 +178,37 @@ def run_with_timeout(fn: Callable[[], object], timeout: float):
     return box.get("value")
 
 
+def _build_memory_generate(settings: BrainSettings | None, gateway, llm_obj=None, plain_text: bool = False):
+    if settings is None and llm_obj is None:
+        return None
+    s = settings or getattr(llm_obj, "settings", None)
+    gw = gateway or getattr(llm_obj, "_gateway", None)
+    if s is None and gw is None:
+        return None
+
+    def memory_generate(system_prompt: str, user_text: str) -> str:
+        if s is not None and not s.enabled:
+            raise GatewayUnavailable("brain disabled by setting")
+        active_gw = gw or getattr(llm_obj, "_gateway", None)
+        if active_gw is None:
+            if s is None:
+                raise GatewayUnavailable("memory classifier gateway not configured")
+            active_gw = make_gateway(s)
+            if llm_obj is not None and hasattr(llm_obj, "_gateway"):
+                llm_obj._gateway = active_gw
+        if plain_text and "response_mime_type" in inspect.signature(active_gw.generate).parameters:
+            return active_gw.generate(
+                system_prompt,
+                [("user", user_text)],
+                response_mime_type=None,
+                temperature=0.3,
+                max_output_tokens=120,
+            )
+        return active_gw.generate(system_prompt, [("user", user_text)])
+
+    return memory_generate
+
+
 class EvaCore:
     def __init__(
         self,
@@ -140,6 +221,12 @@ class EvaCore:
         confirm: Callable[[str], bool] | None = None,
         cancel_event: threading.Event | None = None,
         plan_settings: PlanSettings | None = None,
+        memory=None,
+        context: ShortTermContext | None = None,
+        memory_chat: MemoryChat | None = None,
+        history: SessionHistory | None = None,
+        habits: HabitTracker | None = None,
+        habit_assistant: HabitAssistant | None = None,
     ) -> None:
         self.registry = registry if registry is not None else CapabilityRegistry()
         self.settings = settings or CoreSettings()
@@ -149,6 +236,8 @@ class EvaCore:
         self._cancel_event = cancel_event
         self._plan_settings = plan_settings or PlanSettings()
 
+        b_settings: BrainSettings | None = None
+        gateway = None
         if planner is not _DEFAULT:
             self.planner: Planner | None = planner
             self.brain: Brain | None = brain if brain is not _DEFAULT else None
@@ -170,6 +259,27 @@ class EvaCore:
                                    plan_settings=self._plan_settings)
             self.brain = None
 
+        llm_obj = self.planner or self.brain
+        if memory is None:
+            load_env_file()
+            mem_gen = _build_memory_generate(b_settings, gateway, llm_obj)
+            self.memory = TypedMemoryAssistant(MemoryStoreV2(), generate=mem_gen)
+        else:
+            self.memory = memory
+        self.context = context if context is not None else ShortTermContext()
+        self.history = history if history is not None else SessionHistory()
+        self.habits = habits if habits is not None else HabitTracker()
+        self.habit_assistant = habit_assistant if habit_assistant is not None else HabitAssistant(self.habits)
+        if memory_chat is None:
+            chat_gen = _build_memory_generate(b_settings, gateway, llm_obj, plain_text=True)
+            chat_store = self.memory.store if isinstance(getattr(self.memory, "store", None), MemoryStoreV2) else MemoryStoreV2()
+            self.memory_chat = MemoryChat(chat_store, generate=chat_gen)
+        else:
+            self.memory_chat = memory_chat
+
+    def end_session(self) -> None:
+        self.history.end_session()
+
     def cancel(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
@@ -177,12 +287,13 @@ class EvaCore:
     # ---- public ---------------------------------------------------------------
     def handle(self, request: RequestObject, cancel: threading.Event | None = None) -> CoreResult:
         started = time.perf_counter()
+        original_text = request.clean_text
         if cancel is not None:
             self._cancel_event = cancel
         elif self._cancel_event is None:
             self._cancel_event = threading.Event()
         try:
-            result = self._handle(request)
+            result = self._handle(request, original_text=original_text)
             self._set_state(InterfaceState.BACKGROUND)
         except Exception:
             log.exception("Core crashed on request %s", request.request_id)
@@ -191,29 +302,68 @@ class EvaCore:
                                 "Something went wrong inside EVA. I wrote it in the log.",
                                 "internal_error")
         result = dataclasses.replace(result, seconds=round(time.perf_counter() - started, 2))
+        self.history.record(
+            original_text,
+            result.reply,
+            request.mode.value,
+            result.outcome.value,
+            result.reason,
+        )
         log.info("Core result | id=%s | %s | reason=%s | capability=%s | %.2fs | reply=%r",
                  result.request_id, result.outcome.value, result.reason,
                  result.capability, result.seconds, result.reply)
         return result
 
     # ---- steps ----------------------------------------------------------------
-    def _handle(self, request: RequestObject) -> CoreResult:
+    def _handle(self, request: RequestObject, original_text: str | None = None) -> CoreResult:
+        if original_text is None:
+            original_text = request.clean_text
         self._set_state(InterfaceState.PROCESSING)
         log.info("Core received %s | mode=%s | source=%s | confidence=%s | text=%r",
                  request.request_id, request.mode.value, request.source.value,
                  request.confidence, request.clean_text)
 
+        if request.mode is Mode.COMMAND_MODE:
+            min_conf = self.settings.min_command_confidence
+            if request.confidence is not None and request.confidence < min_conf:
+                return self._result(request, TaskOutcome.FAILED, "low_confidence",
+                                    "I'm not sure I heard that right. Please say it again.")
+
+        # (a0) habit commands before memory commands
+        hab = self.habit_assistant.handle(request.clean_text)
+        if hab is not None:
+            outcome = getattr(TaskOutcome, hab.get("outcome", "FAILED"), TaskOutcome.FAILED)
+            return CoreResult(
+                request_id=request.request_id,
+                outcome=outcome,
+                reply=hab["message"],
+                reason="habits",
+                capability=hab.get("capability"),
+            )
+
+        # (a) memory commands first (sees "yes" after "forget everything" too)
+        mem = self.memory.handle(request.clean_text)
+        if mem is not None:
+            outcome = getattr(TaskOutcome, mem.get("outcome", "FAILED"), TaskOutcome.FAILED)
+            return CoreResult(
+                request_id=request.request_id,
+                outcome=outcome,
+                reply=mem["message"],
+                reason="memory",
+                capability=mem.get("capability"),
+            )
+
+        # (b) follow-ups: "again", "close it"
+        rewritten = self.context.rewrite(request.clean_text)
+        if rewritten:
+            log.info("Follow-up %r -> %r", request.clean_text, rewritten)
+            request = dataclasses.replace(request, clean_text=rewritten, mode=Mode.COMMAND_MODE)
+
         if request.mode is Mode.CONVERSATION_MODE:
             if self.planner is None and self.brain is None:
                 return self._result(request, TaskOutcome.FAILED, "conversation_not_ready",
                                     f"I heard: {request.clean_text}. I can't chat yet.")
-            return self._handle_with_llm(request, "CONVERSATION_MODE")
-
-        # COMMAND_MODE
-        min_conf = self.settings.min_command_confidence
-        if request.confidence is not None and request.confidence < min_conf:
-            return self._result(request, TaskOutcome.FAILED, "low_confidence",
-                                "I'm not sure I heard that right. Please say it again.")
+            return self._handle_with_llm(request, "CONVERSATION_MODE", original_text=original_text)
 
         # Local understanding, quick commands first:
         quick_match = parse_quick_command(request.clean_text)
@@ -230,6 +380,25 @@ class EvaCore:
                 )
                 return self._run_capability(quick_req, cap, quick_match.args)
             elif any(k in self.registry.names() for k in ("tell_time", "tell_date", "battery_status", "volume_up", "volume_down", "volume_mute", "take_screenshot")):
+                return self._result(request, TaskOutcome.FAILED, "no_capability",
+                                    "I don't know how to do that yet.")
+
+        # Local understanding, site search first (before web_search):
+        hit = parse_site_search(request.clean_text)
+        if hit:
+            site, query = hit
+            cap = self.registry.get("site_search")
+            if cap is not None:
+                site_req = RequestObject(
+                    raw_text=request.raw_text,
+                    clean_text=request.clean_text,
+                    source=request.source,
+                    mode=Mode.COMMAND_MODE,
+                    confidence=request.confidence,
+                    request_id=request.request_id,
+                )
+                return self._run_capability(site_req, cap, {"site": site, "query": query})
+            elif "open_app" in self.registry.names() and not any(k in self.registry.names() for k in ("open_url", "web_search", "site_search")):
                 return self._result(request, TaskOutcome.FAILED, "no_capability",
                                     "I don't know how to do that yet.")
 
@@ -269,7 +438,7 @@ class EvaCore:
             return self._result(request, TaskOutcome.FAILED, "no_capability",
                                 "I don't know how to do that yet.")
 
-        return self._handle_with_llm(request, "COMMAND_MODE")
+        return self._handle_with_llm(request, "COMMAND_MODE", original_text=original_text)
 
     def _run_capability(self, request: RequestObject, capability: Capability, args: dict) -> CoreResult:
         decision = self.gate.check(capability, request)
@@ -284,15 +453,17 @@ class EvaCore:
 
         return self._execute(request, capability, args)
 
-    def _handle_with_llm(self, request: RequestObject, mode: str) -> CoreResult:
+    def _handle_with_llm(self, request: RequestObject, mode: str,
+                         original_text: str | None = None) -> CoreResult:
         if self.planner is not None:
-            return self._handle_with_planner(request, mode)
+            return self._handle_with_planner(request, mode, original_text=original_text)
         if self.brain is not None:
-            return self._handle_with_brain(request, mode)
+            return self._handle_with_brain(request, mode, original_text=original_text)
         return self._result(request, TaskOutcome.FAILED, "no_brain",
                             "My language brain is not available right now.")
 
-    def _handle_with_planner(self, request: RequestObject, mode: str) -> CoreResult:
+    def _handle_with_planner(self, request: RequestObject, mode: str,
+                             original_text: str | None = None) -> CoreResult:
         assert self.planner is not None
         specs = build_specs_for_planner(self.registry)
         if self.planner.specs:
@@ -300,15 +471,24 @@ class EvaCore:
         if specs:
             self.planner.specs = specs
 
-        result: PlanResult = self.planner.plan(request.clean_text, mode=mode)
+        result: PlanResult = self.planner.plan(
+            request.clean_text,
+            mode=mode,
+            history=self.history,
+            current_text=original_text,
+        )
         log.info("Planner result | status=%s | kind=%s | outcome=%s | reply=%r",
                  result.status.value, result.kind, result.task_outcome, result.reply)
         if result.detail:
             log.info("Planner technical detail: %s", result.detail)
 
         if result.kind == "plan" and result.ok:
-            runner = PlanRunner(run_step=self._run_plan_step, confirm=self._confirm,
-                                settings=self._plan_settings)
+            single_step = len(result.steps) == 1
+            runner = PlanRunner(
+                run_step=lambda step: self._run_plan_step(step, record=single_step, original_text=request.clean_text),
+                confirm=self._confirm,
+                settings=self._plan_settings,
+            )
             self._set_state(InterfaceState.EXECUTING)
             outcome: PlanOutcome = runner.run(result, cancel=self._cancel_event)
             self._set_state(InterfaceState.RESPONDING)
@@ -326,14 +506,15 @@ class EvaCore:
                 capability=None,
             )
 
+        reply = self._enhance_chat_reply(request.clean_text, result)
         outcome = getattr(TaskOutcome, result.task_outcome, TaskOutcome.FAILED)
         if mode == "COMMAND_MODE":
             reason = "no_capability"
         else:
             reason = "chat" if (result.ok and result.kind == "chat") else f"planner_{result.status.value.lower()}"
-        return self._result(request, outcome, reason, result.reply)
+        return self._result(request, outcome, reason, reply)
 
-    def _run_plan_step(self, step: PlanStep) -> tuple[str, str]:
+    def _run_plan_step(self, step: PlanStep, record: bool = True, original_text: str | None = None) -> tuple[str, str]:
         capability = self.registry.get(step.capability)
         if capability is None:
             log.warning("Plan step requested unknown capability '%s'", step.capability)
@@ -382,10 +563,12 @@ class EvaCore:
                     return "FAILED", f"I couldn't find a file named {step_args.get('name', '')}."
                 args = step_args
 
-        core_result = self._execute(step_request, capability, args)
+        record_text = original_text if (original_text and clean_text == step.capability) else clean_text
+        core_result = self._execute(step_request, capability, args, record=record, record_text=record_text)
         return core_result.outcome.value, core_result.reply
 
-    def _handle_with_brain(self, request: RequestObject, mode: str) -> CoreResult:
+    def _handle_with_brain(self, request: RequestObject, mode: str,
+                           original_text: str | None = None) -> CoreResult:
         if self.brain is None:
             return self._result(request, TaskOutcome.FAILED, "no_brain",
                                 "My language brain is not available right now.")
@@ -394,7 +577,12 @@ class EvaCore:
         if specs:
             self.brain.specs = specs
 
-        result = self.brain.think(request.clean_text, mode=mode)
+        result = self.brain.think(
+            request.clean_text,
+            mode=mode,
+            history=self.history,
+            current_text=original_text,
+        )
         log.info("Brain result | status=%s | kind=%s | outcome=%s | reply=%r",
                  result.status.value, result.kind, result.task_outcome, result.reply)
         if result.detail:
@@ -403,12 +591,13 @@ class EvaCore:
         if result.kind == "action" and result.ok and result.proposal:
             return self._handle_brain_action(request, result)
 
+        reply = self._enhance_chat_reply(request.clean_text, result)
         outcome = getattr(TaskOutcome, result.task_outcome, TaskOutcome.FAILED)
         if mode == "COMMAND_MODE":
             reason = "no_capability"
         else:
             reason = "chat" if (result.ok and result.kind == "chat") else f"brain_{result.status.value.lower()}"
-        return self._result(request, outcome, reason, result.reply)
+        return self._result(request, outcome, reason, reply)
 
     def _handle_brain_action(self, request: RequestObject, brain_result: BrainResult) -> CoreResult:
         proposal = brain_result.proposal
@@ -458,56 +647,114 @@ class EvaCore:
 
         return self._execute(prop_request, capability, args)
 
-    def _execute(self, request: RequestObject, capability: Capability, args: dict) -> CoreResult:
+    def _execute(
+        self,
+        request: RequestObject,
+        capability: Capability,
+        args: dict,
+        record: bool = True,
+        record_text: str | None = None,
+    ) -> CoreResult:
         self._set_state(InterfaceState.EXECUTING)
         log.info("Executing '%s' with %s", capability.name, args)
 
-        try:
-            result = run_with_timeout(lambda: capability.execute(args), capability.timeout_s)
-        except TimeoutError:
-            return self._result(request, TaskOutcome.TIMEOUT, "timeout",
-                                "That took too long, so I stopped waiting.", capability)
-        except Exception:
-            log.exception("Capability '%s' raised an error", capability.name)
-            return self._result(request, TaskOutcome.FAILED, "capability_error",
-                                "Something went wrong while I tried to do that.", capability)
+        raw_result_box: list[CapabilityResult | None] = [None]
+        crash_box: list[Exception | None] = [None]
+        type_error_box: list[bool] = [False]
+        verify_error_box: list[bool] = [False]
+        verified_failed_box: list[bool] = [False]
 
-        if not isinstance(result, CapabilityResult):
-            log.error("Capability '%s' returned %r instead of a CapabilityResult",
-                      capability.name, type(result).__name__)
-            return self._result(request, TaskOutcome.FAILED, "capability_error",
-                                "Something went wrong while I tried to do that.", capability)
+        def _execute_cap() -> dict:
+            try:
+                res = capability.execute(args)
+            except Exception as exc:
+                crash_box[0] = exc
+                raise
+            if not isinstance(res, CapabilityResult):
+                type_error_box[0] = True
+                raise TypeError(f"Capability '{capability.name}' returned {type(res).__name__} instead of CapabilityResult")
+            raw_result_box[0] = res
+            d = {"outcome": res.outcome.value, "message": res.message, **res.details}
+            if res.outcome != TaskOutcome.SUCCESS:
+                d["clear_answer"] = True
+            return d
 
-        if result.outcome is TaskOutcome.SUCCESS:
-            return self._verify(request, capability, args, result)
+        def _verify_result(res_dict: dict) -> Verification:
+            if res_dict.get("outcome") in ("FAILED", "TIMEOUT", "PARTIAL"):
+                return Verification(res_dict["outcome"], res_dict.get("message", ""))
 
-        defaults = {
-            TaskOutcome.PARTIAL: "I only finished part of that.",
-            TaskOutcome.FAILED: "I couldn't do that.",
-            TaskOutcome.TIMEOUT: "That took too long, so I stopped waiting.",
-            TaskOutcome.UNKNOWN: "I'm not sure if that worked.",
-        }
-        return self._result(request, result.outcome,
-                            f"capability_{result.outcome.value.lower()}",
-                            result.message or defaults[result.outcome], capability)
+            cap_res = raw_result_box[0]
+            if cap_res is not None and type(capability).verify is not Capability.verify:
+                try:
+                    verified = capability.verify(args, cap_res)
+                    if verified is False:
+                        verified_failed_box[0] = True
+                        res_dict["window_verified"] = False
+                        return Verification("FAILED", "Could not confirm it worked.")
+                    elif verified is True:
+                        res_dict["window_verified"] = True
+                except Exception as exc:
+                    verify_error_box[0] = True
+                    log.exception("Verification of '%s' failed to run", capability.name)
+                    return Verification("UNKNOWN", f"verify_error: {exc}")
 
-    def _verify(self, request: RequestObject, capability: Capability, args: dict,
-                result: CapabilityResult) -> CoreResult:
-        """The capability SAYS it worked. Check that it REALLY did."""
-        try:
-            verified = run_with_timeout(lambda: capability.verify(args, result),
-                                        capability.verify_timeout_s)
-        except Exception:
-            log.exception("Verification of '%s' failed to run", capability.name)
-            return self._result(request, TaskOutcome.UNKNOWN, "verify_error",
-                                "I did it, but I couldn't check that it worked.", capability)
-        if verified is not True:
-            return self._result(request, TaskOutcome.FAILED, "verified_failed",
-                                "I tried, but I couldn't confirm it worked.", capability)
-        return self._result(request, TaskOutcome.SUCCESS, "ok",
-                            result.message or "Done.", capability)
+            v = verify(capability.name, args, res_dict)
+            if v.outcome == "FAILED":
+                verified_failed_box[0] = True
+            elif v.outcome == "UNKNOWN" and cap_res is not None and type(capability).verify is not Capability.verify:
+                return Verification("SUCCESS", res_dict.get("message", "Done."))
+            return v
+
+        timeout = getattr(capability, "timeout_s", 10.0)
+        if capability.name in NO_RETRY_CAPABILITIES:
+            retries = 0
+            safe = False
+        else:
+            retries = 1 if capability.name in SAFE_TO_RETRY else 0
+            safe = capability.name in SAFE_TO_RETRY
+
+        final = run_with_recovery(
+            execute=_execute_cap,
+            verify_fn=_verify_result,
+            retries=retries,
+            safe_to_retry=safe,
+            timeout=timeout,
+        )
+
+        action_name = ACTION_NAMES.get(capability.name, "that")
+        speech = spoken_message(final, action_name)
+
+        outcome_str = final.get("outcome", "FAILED")
+        if record:
+            self.context.record(record_text or request.clean_text, capability.name, args, outcome_str)
+        self.habits.observe(capability.name, args, outcome_str)
+        task_outcome = getattr(TaskOutcome, outcome_str, TaskOutcome.FAILED)
+
+        if type_error_box[0] or crash_box[0] is not None:
+            reason = "capability_error"
+        elif outcome_str == "TIMEOUT":
+            reason = "timeout"
+        elif verify_error_box[0]:
+            reason = "verify_error"
+        elif verified_failed_box[0]:
+            reason = "verified_failed"
+        elif task_outcome == TaskOutcome.SUCCESS:
+            reason = "ok"
+        else:
+            reason = f"capability_{outcome_str.lower()}"
+
+        return self._result(request, task_outcome, reason, speech, capability)
 
     # ---- helpers --------------------------------------------------------------
+    def _enhance_chat_reply(self, user_text: str, llm_result) -> str:
+        reply = llm_result.reply
+        status_val = getattr(llm_result.status, "value", llm_result.status)
+        if status_val == "OK" and llm_result.kind == "chat":
+            better = self.memory_chat.enhance(user_text, reply, kind="chat")
+            if better:
+                return better
+        return reply
+
     @staticmethod
     def _result(request: RequestObject, outcome: TaskOutcome, reason: str, reply: str,
                 capability: Capability | None = None) -> CoreResult:

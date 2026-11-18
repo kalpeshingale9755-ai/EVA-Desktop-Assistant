@@ -497,6 +497,134 @@ class PlannerIntegrationTests(unittest.TestCase):
         self.assertEqual(len(gateway.calls), 1)
 
 
+class SessionHistoryIntegrationTests(unittest.TestCase):
+    def _make_memory(self, tmp):
+        from pathlib import Path
+        from eva.memory.memory_store_v2 import MemoryStoreV2
+        from eva.memory.typed_memory_assistant import TypedMemoryAssistant
+        return TypedMemoryAssistant(MemoryStoreV2(Path(tmp) / "mem.json"))
+
+    def test_planner_receives_chat_and_action_history_with_note(self):
+        import tempfile
+        from pathlib import Path
+        from eva.memory.memory_chat import MemoryChat
+        from eva.memory.memory_store_v2 import MemoryStoreV2
+        from eva.memory.session_history import HISTORY_NOTE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = FakeGateway(reply={
+                "kind": "chat",
+                "steps": [],
+                "confidence": 1.0,
+                "reply": "The capital of France is Paris.",
+            })
+            planner = Planner(settings=BrainSettings(api_key="k"), gateway=gateway)
+            reg = CapabilityRegistry()
+            reg.register(Fake("open_app", keyword="notepad"))
+            mem = self._make_memory(tmp)
+            chat_mem = MemoryChat(MemoryStoreV2(Path(tmp) / "mem.json"))
+            core = EvaCore(registry=reg, planner=planner, memory=mem, memory_chat=chat_mem)
+
+            core.handle(req("what is the capital of France", mode=Mode.CONVERSATION_MODE))
+            core.handle(req("open notepad", mode=Mode.COMMAND_MODE))
+            core.handle(req("and its population?", mode=Mode.CONVERSATION_MODE))
+
+            self.assertEqual(len(gateway.calls), 2)
+            prompt, msgs = gateway.calls[1]
+            self.assertIn(HISTORY_NOTE, prompt)
+            self.assertEqual(msgs, [
+                ("user", "what is the capital of France"),
+                ("model", "The capital of France is Paris."),
+                ("user", "open notepad"),
+                ("model", "Opened Notepad."),
+                ("user", "and its population?"),
+            ])
+
+            core.end_session()
+            self.assertEqual(len(core.history), 0)
+
+    def test_sensitive_and_low_confidence_turns_not_kept(self):
+        import tempfile
+        from pathlib import Path
+        from eva.memory.memory_chat import MemoryChat
+        from eva.memory.memory_store_v2 import MemoryStoreV2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = FakeGateway(reply={"kind": "chat", "steps": [], "confidence": 1.0, "reply": "No idea."})
+            planner = Planner(settings=BrainSettings(api_key="k"), gateway=gateway)
+            mem = self._make_memory(tmp)
+            chat_mem = MemoryChat(MemoryStoreV2(Path(tmp) / "mem.json"))
+            core = EvaCore(planner=planner, memory=mem, memory_chat=chat_mem)
+
+            core.handle(req("remember that my wifi password is abc", mode=Mode.CONVERSATION_MODE))
+            core.handle(req("open notepad", mode=Mode.COMMAND_MODE, conf=0.1))
+            core.handle(req("what did I just say?", mode=Mode.CONVERSATION_MODE))
+
+            self.assertEqual(len(gateway.calls), 1)
+            self.assertEqual(gateway.calls[0][1], [("user", "what did I just say?")])
+
+
+class HabitsIntegrationTests(unittest.TestCase):
+    def test_habit_commands_handled_and_actions_observed(self):
+        import tempfile
+        from pathlib import Path
+        from eva.memory.habits import HabitTracker
+        from eva.memory.habit_commands import HabitAssistant
+
+        class FakeApp(Fake):
+            def match(self, request):
+                return {"apps": [{"name": "Spotify"}]} if self.keyword in request.clean_text.lower() else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h_path = Path(tmp) / "eva_habits.json"
+            tracker = HabitTracker(h_path)
+            assistant = HabitAssistant(tracker)
+            reg = CapabilityRegistry()
+            cap = FakeApp("open_app", keyword="spotify")
+            reg.register(cap)
+            core = EvaCore(registry=reg, habits=tracker, habit_assistant=assistant)
+
+            # "are you learning?"
+            r = core.handle(req("are you learning", mode=Mode.CONVERSATION_MODE))
+            self.assertEqual(r.outcome, TaskOutcome.SUCCESS)
+            self.assertEqual(r.reason, "habits")
+            self.assertIn("Yes, I'm learning", r.reply)
+
+            # "what have you learned about me?"
+            r = core.handle(req("what have you learned about me", mode=Mode.CONVERSATION_MODE))
+            self.assertEqual(r.outcome, TaskOutcome.SUCCESS)
+            self.assertEqual(r.reason, "habits")
+            self.assertIn("haven't learned any habits yet", r.reply)
+
+            # Stage 10.1: "what have you learnt about me" and "so far"
+            r_learnt = core.handle(req("what have you learnt about me", mode=Mode.CONVERSATION_MODE))
+            self.assertEqual(r_learnt.outcome, TaskOutcome.SUCCESS)
+            self.assertEqual(r_learnt.reason, "habits")
+            self.assertIn("haven't learned any habits yet", r_learnt.reply)
+
+            r_so_far = core.handle(req("what have you learned about me so far", mode=Mode.CONVERSATION_MODE))
+            self.assertEqual(r_so_far.outcome, TaskOutcome.SUCCESS)
+            self.assertEqual(r_so_far.reason, "habits")
+
+            # habit commands must not be recorded in short term action context
+            self.assertIsNone(core.context.last_success())
+            self.assertEqual(len(core.context._turns), 0)
+
+            # Action execution is observed
+            r_act = core.handle(req("open spotify", mode=Mode.COMMAND_MODE))
+            self.assertEqual(r_act.outcome, TaskOutcome.SUCCESS)
+            counters = tracker.counters()
+            self.assertIn("app:spotify", counters)
+            self.assertEqual(counters["app:spotify"]["count"], 1)
+
+            # Non-learnable action (fake capability without learnable name) is not observed
+            cap_other = Fake("custom_tool", keyword="tool")
+            reg.register(cap_other)
+            r_other = core.handle(req("run tool", mode=Mode.COMMAND_MODE))
+            self.assertEqual(r_other.outcome, TaskOutcome.SUCCESS)
+            self.assertNotIn("app:tool", tracker.counters())
+            self.assertNotIn("site:tool", tracker.counters())
+
 
 if __name__ == "__main__":
     unittest.main()

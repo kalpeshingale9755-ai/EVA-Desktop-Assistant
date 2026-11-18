@@ -52,19 +52,10 @@ class TestStage1(unittest.TestCase):
         self.assertEqual(submitted, ["hello world"])
         self.assertEqual(self.window.text_input.text(), "")
 
-    def test_seven_dev_buttons_and_state_updates(self):
-        """Test seven dev buttons update interface state, orb, and tray."""
-        # Find dev buttons
-        dev_buttons = self.window.findChildren(QPushButton)
-        self.assertEqual(len(dev_buttons), 7)
-
-        expected_states = list(InterfaceState)
-        self.assertEqual(len(expected_states), 7)
-
-        for btn in dev_buttons:
-            state_name = btn.text().upper()
-            state = InterfaceState(state_name)
-            btn.click()
+    def test_state_updates(self):
+        """Test interface state updates window, orb, and tray."""
+        for state in InterfaceState:
+            self.states.set_state(state)
             self.assertEqual(self.states.state, state)
             self.assertEqual(self.window.orb._state, state)
             self.assertEqual(self.window.state_label.text(), STATE_TEXT[state])

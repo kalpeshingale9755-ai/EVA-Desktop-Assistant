@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Dict
 
+from eva.memory.self_knowledge import with_self_knowledge
 from .specs import CapabilitySpec
 
 
@@ -21,7 +22,7 @@ def build_system_prompt(specs: Dict[str, CapabilitySpec], mode: str) -> str:
     else:
         mode_rule = ("The user is giving a command. Prefer kind=action when a capability fits; "
                      "keep chat answers very short.")
-    return f"""You are the language brain of EVA, a voice assistant on a Windows 11 laptop.
+    prompt = f"""You are the language brain of EVA, a voice assistant on a Windows 11 laptop.
 You do NOT run anything. You only reply with ONE JSON object and nothing else.
 
 Capabilities EVA can run (the only ones that exist):
@@ -40,3 +41,4 @@ Rules:
 - If unsure, use kind "unknown" with a low confidence.
 - {mode_rule}
 """
+    return with_self_knowledge(prompt)

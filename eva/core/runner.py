@@ -43,6 +43,9 @@ class CoreRunner(QObject):
     def cancel(self) -> None:
         self.core.cancel()
 
+    def end_session(self) -> None:
+        self.core.end_session()
+
     def shutdown(self) -> None:
         self._queue.put(_STOP)
         self._thread.join(timeout=3)

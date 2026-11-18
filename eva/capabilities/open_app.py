@@ -12,6 +12,7 @@ Safety:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import time
 from typing import Callable
 
@@ -28,6 +29,28 @@ log = get_logger("eva.cap.open_app")
 
 _NO_INDEX = "NO_INDEX"
 _EXPLORER_CLASS = "CabinetWClass"
+
+
+def _detect_process_name(app: dict) -> str:
+    argv = app.get("argv") or ()
+    if argv:
+        exe = Path(argv[0]).name
+        if exe.lower().endswith(".exe"):
+            return exe
+    app_id = app.get("app_id") or ""
+    if app_id.lower().endswith(".exe"):
+        return Path(app_id).name
+    name = app.get("name", "").strip()
+    if name:
+        norm = name.lower()
+        if "notepad" in norm:
+            return "notepad.exe"
+        if "calculator" in norm:
+            return "calc.exe"
+        if "explorer" in norm:
+            return "explorer.exe"
+        return f"{norm.replace(' ', '')}.exe"
+    return ""
 
 
 def load_aliases(settings: AppSettings) -> dict[str, str]:
@@ -106,9 +129,12 @@ class OpenAppCapability(Capability):
         except OSError:
             log.exception("Could not start %s", app["name"])
             return CapabilityResult(TaskOutcome.FAILED, f"I couldn't open {app['name']}.")
-        log.info("Started %s (heard %r) | windows before=%d", app["name"], args["query"], len(before))
+        proc = _detect_process_name(app)
+        log.info("Started %s (heard %r) | windows before=%d | proc=%s",
+                 app["name"], args["query"], len(before), proc)
         return CapabilityResult(TaskOutcome.SUCCESS, f"Opened {app['name']}.",
-                                {"name": app["name"], "before": sorted(before), "before_fg": before_fg})
+                                {"name": app["name"], "before": sorted(before),
+                                 "before_fg": before_fg, "process": proc})
 
     def verify(self, args: dict, result: CapabilityResult) -> bool:
         """Wait for proof. Proof = a NEW window (best: its title has the app's name),

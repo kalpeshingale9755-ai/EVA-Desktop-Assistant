@@ -46,6 +46,7 @@ def run_app() -> int:
         on_start=bridge.speech_started.emit,
         on_end=bridge.speech_ended.emit,
         on_error=bridge.speech_error.emit,
+        voice_bridge=window.voice_bridge,
     )
     app.aboutToQuit.connect(speaker.shutdown)
 
@@ -53,6 +54,7 @@ def run_app() -> int:
     core_runner = CoreRunner(parent=app)
     register_default_capabilities(core_runner.registry)
     core_runner.state_changed.connect(lambda state: states.set_state(state))
+    app.aboutToQuit.connect(core_runner.end_session)
     app.aboutToQuit.connect(core_runner.shutdown)
 
     def on_core_result(request, result) -> None:
@@ -75,6 +77,7 @@ def run_app() -> int:
         clean_norm = " ".join((raw_text or "").lower().split()).strip(" .,!?")
         if clean_norm in ("stop", "cancel", "eva stop", "eva cancel", "hey eva stop", "hey eva cancel"):
             core_runner.cancel()
+            speaker.stop()
         request = understand(raw_text, source, confidence, force_command=force_command)
         if request is None:
             window.show_understood("Nothing to do.")

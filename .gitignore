@@ -5,6 +5,8 @@ __pycache__/
 *.env
 logs/
 data/
+data/eva_memory.json
+screenshots/
 .vscode/
 .idea/
 node_modules/

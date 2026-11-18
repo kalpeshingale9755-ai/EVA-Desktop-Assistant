@@ -346,10 +346,12 @@ class TakeScreenshotCapability(Capability):
         return None
 
     def execute(self, args: dict) -> CapabilityResult:
+        from eva.capabilities.screenshot import take_screenshot as new_screenshot
         now = self._now_fn() if self._now_fn else None
-        res = take_screenshot(directory=self._directory, capturer=self._capturer, now=now)
-        outcome = TaskOutcome.SUCCESS if res.outcome == "SUCCESS" else TaskOutcome.FAILED
-        return CapabilityResult(outcome, res.message, {"detail": res.detail})
+        grabber = self._capturer if self._capturer else None
+        res = new_screenshot(grabber=grabber, base_dir=self._directory, now=now)
+        outcome = TaskOutcome.SUCCESS if res.get("outcome") == "SUCCESS" else TaskOutcome.FAILED
+        return CapabilityResult(outcome, res.get("message", ""), {"path": res.get("path")})
 
 
 def register_quick_capabilities(registry: CapabilityRegistry) -> None:

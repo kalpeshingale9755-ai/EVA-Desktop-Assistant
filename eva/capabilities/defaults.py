@@ -9,6 +9,7 @@ from eva.capabilities.file_settings import FileSettings
 from eva.capabilities.open_app import OpenAppCapability
 from eva.capabilities.open_file import OpenFileCapability
 from eva.capabilities.quick_actions import register_quick_capabilities
+from eva.capabilities.site_search import SiteSearchCapability
 from eva.capabilities.system_probe import WindowsProbe
 from eva.capabilities.web_actions import OpenUrlCapability, WebSearchCapability
 from eva.core.registry import CapabilityRegistry
@@ -36,5 +37,6 @@ def register_default_capabilities(registry: CapabilityRegistry, probe=None,
     registry.register(CloseAppCapability(probe, index, settings))
     registry.register(OpenUrlCapability())
     registry.register(WebSearchCapability())
+    registry.register(SiteSearchCapability())
     register_quick_capabilities(registry)
     return index

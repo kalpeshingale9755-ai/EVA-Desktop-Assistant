@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>EVA Orb</title>
+<style>
+  :root { box-sizing: border-box; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: radial-gradient(circle at 50% 48%, #0e3b3d 0%, #061c1e 45%, #020a0b 100%);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-family: "Segoe UI", system-ui, sans-serif; color: #bff; overflow: hidden;
+  }
+  #stage { width: min(96vw, 82vh, 880px); aspect-ratio: 1; cursor: default; }
+  canvas { width: 100%; height: 100%; display: block; filter: drop-shadow(0 0 7px rgba(130,255,255,.55)); }
+  .name { margin-top: 1.2rem; font-size: 1.5rem; letter-spacing: .5em; padding-left: .5em; font-weight: 300; color: #d9ffff; text-shadow: 0 0 14px #00e5ee; }
+  .hint { margin-top: .5rem; font-size: .85rem; color: #6fb8ba; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c"></canvas></div>
+<div class="name">EVA</div>
+<div class="hint" id="hint" style="display:none"></div>
+<script>
+(function () {
+  /* ============================================================
+     EVA ORB: ARCHITECTURE NOTES (read this before changing anything)
+     1. NEURAL NETWORK ORB (the core): a glowing cyan core ball inside two wireframe
+        shells (irregular inner shell, slightly irregular outer shell) with energy pulses
+        running along the lines. Built by build() and kept in `layers`.
+     2. SPEAKING SPHERE: a sphere of about 900 glowing wave particles wrapped around the
+        neural network orb, at radius 1.17 (outside the outer wireframe at 1.0, inside the
+        half rings at 1.4 and beyond). THIS IS THE PART THAT MOVES WITH EVA'S VOICE.
+        Wave height, wave speed, particle size and brightness are all driven by the
+        variable `voice` (0 = silent, 1 = loud). When silent it keeps a soft idle ripple.
+        HOW TO CONNECT IT TO THE REAL VOICE (pick one):
+          a) window.connectEVAAudio(audioElementOrMediaStream)  once, and it follows the audio.
+          b) window.setEVAVoice(level)  every animation frame, level from 0 to 1.
+        Also call window.setEVASpeaking(true/false) when EVA starts or stops talking
+        (connectEVAAudio does this automatically). window.setEVAVoice() with no argument
+        goes back to the tap-to-speak simulation.
+     3. HALF RINGS: three orbiting half rings of glowing square particles, wired to the core
+        with wireframe spokes. The core sends cyan data packets out and the rings reply with
+        white packets. The cycle runs faster while `speaking` is true.
+     4. The tap-to-speak toggle on the orb only simulates speech for testing. In production,
+        drive `speaking` and `voice` from EVA's real audio instead.
+     5. SPEAKING MODE (SPEAK_FX flag at the top; false switches all speaking animation off):
+        while EVA speaks, the WHOLE ORB gently swells a little bigger and smaller (slow, about 3.5%,
+        set by swellAmp in the breathe line) and the SPEAKING SPHERE becomes wavy (set by voice). Nothing else speeds up.
+     ============================================================ */
+  var swellAmp = 0;
+  var SPEAK_FX = true; // true = speaking animation on (gentle orb swell + wavy speaking sphere). false = switch all speaking animation off.
+  var cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  var S = 900; cv.width = S; cv.height = S;
+  var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // Symmetric lattice shell: latitude rings with 6-fold symmetry, mirrored top and bottom
+  function build(rad, rings, mult, K, npulse, dir, spd, rand, jit) {
+    var pts = [{ x: 0, y: -rad, z: 0 }, { x: 0, y: rad, z: 0 }], edges = [], seen = {}, adj = [], pulses = [];
+    for (var i = 1; i < rings; i++) {
+      var lat = Math.PI * i / rings, sl = Math.sin(lat), n = 6 * Math.max(1, Math.round(sl * mult));
+      var off = (i % 2) * Math.PI / n;
+      for (var j = 0; j < n; j++) {
+        var th = off + j * 2 * Math.PI / n;
+        var pp = { x: rad * sl * Math.cos(th), y: -rad * Math.cos(lat), z: rad * sl * Math.sin(th), ph: th * 3 }, jq = (jit || 0) * rad;
+        pp.x += (Math.random() - 0.5) * jq; pp.y += (Math.random() - 0.5) * jq; pp.z += (Math.random() - 0.5) * jq;
+        pts.push(pp);
+      }
+    }
+    if (rand) {
+      // Irregular shell: random points clustered near the rim, with a few inner strands
+      pts = [];
+      for (var r0 = 0; r0 < 640; r0++) {
+        var uu = Math.random() * 2 - 1, tt = Math.random() * Math.PI * 2, ss = Math.sqrt(1 - uu * uu);
+        var rr = rad * (0.78 + 0.22 * Math.pow(Math.random(), 0.6) + (Math.random() < 0.12 ? -0.25 * Math.random() : 0));
+        pts.push({ x: ss * Math.cos(tt) * rr, y: uu * rr, z: ss * Math.sin(tt) * rr, ph: Math.random() * 6.28 });
+      }
+    }
+    var N = pts.length;
+    for (var a = 0; a < N; a++) {
+      var d = [];
+      for (var b = 0; b < N; b++) if (a !== b) {
+        var dx = pts[a].x - pts[b].x, dy = pts[a].y - pts[b].y, dz = pts[a].z - pts[b].z;
+        d.push([dx * dx + dy * dy + dz * dz, b]);
+      }
+      d.sort(function (p, q) { return p[0] - q[0]; });
+      for (var k = 0; k < K; k++) {
+        var m = d[k][1], key = a < m ? a + '-' + m : m + '-' + a;
+        if (!seen[key]) { seen[key] = 1; edges.push([a, m]); }
+      }
+    }
+    for (var q = 0; q < N; q++) adj.push([]);
+    for (var e = 0; e < edges.length; e++) { adj[edges[e][0]].push([e, edges[e][1]]); adj[edges[e][1]].push([e, edges[e][0]]); }
+    for (var u = 0; u < npulse; u++) {
+      var pe = Math.floor(Math.random() * edges.length), f = Math.random() < 0.5;
+      pulses.push({ from: f ? edges[pe][0] : edges[pe][1], to: f ? edges[pe][1] : edges[pe][0], t: Math.random(), sp: 0.7 + Math.random() * 1.1 });
+    }
+    return { pts: pts, edges: edges, adj: adj, pulses: pulses, dir: dir, spd: spd, rad: rad, P: new Array(N), lw: 1 };
+  }
+  var layers = [
+    build(0.8, 14, 4.2, 6, 110, 1, 1, true),   // inner shell: irregular
+    build(1.0, 20, 6.2, 6, 120, -1, 0.6, false, 0.16)      // outer shell: mostly regular, slightly irregular
+  ];
+  layers[0].lw = 1.2; layers[0].base = 0.26; layers[0].tint = '235,255,255';
+  layers[1].lw = 1.0; layers[1].base = 0.18; layers[1].tint = '215,245,255';
+
+  // A few connecting threads: inner shell to core, and outer shell to inner shell
+  var coreIdx = [], outLinks = [];
+  for (var ci = 0; ci < 9; ci++) coreIdx.push(Math.floor(Math.random() * layers[0].pts.length));
+  for (var oi = 0; oi < 14; oi++) outLinks.push({ i: Math.floor(Math.random() * layers[1].pts.length), j: -1 });
+
+  // Orbiting half rings made of glowing square particles, wired to the core
+  function gauss() { var u = 1 - Math.random(), v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(6.283 * v); }
+  var sprite = document.createElement('canvas'); sprite.width = sprite.height = 32;
+  (function () {
+    var sx = sprite.getContext('2d'), g = sx.createRadialGradient(16, 16, 0, 16, 16, 16);
+    g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.25, 'rgba(150,255,255,0.8)');
+    g.addColorStop(0.6, 'rgba(0,229,255,0.25)'); g.addColorStop(1, 'rgba(0,229,255,0)');
+    sx.fillStyle = g; sx.fillRect(0, 0, 32, 32);
+  })();
+  var box = document.createElement('canvas'); box.width = box.height = 32;
+  (function () {
+    var bx = box.getContext('2d');
+    bx.shadowColor = 'rgba(0,229,255,1)'; bx.shadowBlur = 8;
+    bx.fillStyle = 'rgba(150,250,255,1)'; bx.fillRect(10, 10, 12, 12);
+    bx.shadowBlur = 0; bx.fillStyle = 'rgba(255,255,255,0.95)'; bx.fillRect(12, 12, 8, 8);
+  })();
+  function ringPos(g, r, th, h) {
+    var x = r * Math.cos(th), z = r * Math.sin(th), y1 = h * g.cX - z * g.sX, z1 = h * g.sX + z * g.cX;
+    return [x * g.cZ - y1 * g.sZ, x * g.sZ + y1 * g.cZ, z1];
+  }
+  function posAt(arr, t) {
+    var segs = arr.length - 1, uu = Math.max(0, Math.min(0.9999, t)) * segs, kk = Math.floor(uu), ff = uu - kk;
+    return [arr[kk][0] + (arr[kk + 1][0] - arr[kk][0]) * ff, arr[kk][1] + (arr[kk + 1][1] - arr[kk][1]) * ff];
+  }
+  var halfRings = [
+    { r: 1.4, rx: 0.62, rz: -0.35, th: -0.45, sp: 0.28, nc: 4, ns: 4 },
+    { r: 1.62, rx: 1.05, rz: 0.55, th: 2.2, sp: -0.2, nc: 4, ns: 3 },
+    { r: 1.82, rx: 0.3, rz: 1.15, th: 4.0, sp: 0.14, nc: 4, ns: 3 }
+  ];
+  halfRings.forEach(function (g) {
+    g.cX = Math.cos(g.rx); g.sX = Math.sin(g.rx); g.cZ = Math.cos(g.rz); g.sZ = Math.sin(g.rz);
+    g.clumps = []; g.tiles = []; g.spokes = [];
+    for (var c = 0; c < g.nc; c++) {
+      var sg = 0.12 + Math.random() * 0.26, t = 0.03 * (0.75 + Math.random() * 0.6), rows = 2 + Math.floor(Math.random() * 3);
+      g.clumps.push({ a: (Math.random() - 0.5) * 2 * (1.35 - sg), sg: sg, t: t, cur: 0, flash: 0 });
+      var da = t * 1.4 / g.r, n = Math.floor(sg / da), col, k;
+      for (col = -n; col <= n; col++) for (k = 0; k < rows; k++) {
+        var edge = Math.abs(col) / (n + 1);
+        if (Math.random() < 0.12 + 0.5 * edge) continue;
+        g.tiles.push({ c: c, d: col * da + (Math.random() - 0.5) * da * 0.3, dr: (k - (rows - 1) / 2) * t * 1.4 / g.r + (Math.random() - 0.5) * 0.008, h: (Math.random() - 0.5) * t * 0.6, s: (1 - 0.5 * edge) * (0.8 + Math.random() * 0.4), ph: Math.random() * 6.28, a: 0 });
+      }
+    }
+    for (var sq = 0; sq < 60; sq++) g.tiles.push({ c: -1, d: 0, a: (Math.random() - 0.5) * 3.1, dr: gauss() * 0.03, h: gauss() * 0.03, s: 0.35 + Math.random() * 0.3, ph: Math.random() * 6.28 });
+    var idx = []; for (var ii = 0; ii < g.nc; ii++) idx.push(ii);
+    idx.sort(function () { return Math.random() - 0.5; }).slice(0, g.ns).forEach(function (cidx) {
+      g.spokes.push({ c: cidx, nodes: [0.22, 0.45, 0.68, 0.88].map(function (f) { return { f: f, ja: (Math.random() - 0.5) * 0.4, hj: (Math.random() - 0.5) * 0.14, jr: (Math.random() - 0.5) * 0.1 }; }) });
+    });
+  });
+  // SPEAKING SPHERE: wave particles around the neural network orb (radius 1.17, inside the half rings).
+  // They move with EVA's voice: see `voice` below and the architecture notes at the top.
+  var speakingSphere = [], voice = 0, extVoice = -1, spN = 900, spi0;
+  for (spi0 = 0; spi0 < spN; spi0++) {
+    var sy = 1 - 2 * (spi0 + 0.5) / spN, srr = Math.sqrt(1 - sy * sy), sth = spi0 * 2.399963, sx0 = Math.cos(sth) * srr, sz0 = Math.sin(sth) * srr;
+    speakingSphere.push({ x: sx0, y: sy, z: sz0, az: Math.atan2(sz0, sx0), pol: Math.acos(sy), s: 0.7 + Math.random() * 0.6 });
+  }
+  // SPEAKING SPHERE input: the real voice level (0 to 1) from EVA's audio. Without it, tapping the orb simulates speech.
+  window.setEVAVoice = function (v) { extVoice = (typeof v === 'number') ? Math.max(0, Math.min(1, v)) : -1; };
+  // Tell the orb whether EVA is currently talking (speeds up rotation and the send/reply cycle).
+  window.setEVASpeaking = function (b) { speaking = SPEAK_FX && !!b; hint.textContent = speaking ? 'EVA is speaking. Tap to stop' : 'Tap the orb to make EVA speak'; };
+  // Optional helper: pass the <audio>/<video> element or MediaStream that plays EVA's voice and the
+  // speaking sphere follows its loudness automatically. (An element can only be connected once.)
+  window.connectEVAAudio = function (source) {
+    var AC = window.AudioContext || window.webkitAudioContext, ac = new AC(), an = ac.createAnalyser();
+    var isStream = (typeof MediaStream !== 'undefined') && source instanceof MediaStream;
+    an.fftSize = 512;
+    ac.createMediaStreamSource && isStream ? ac.createMediaStreamSource(source).connect(an) : ac.createMediaElementSource(source).connect(an);
+    if (!isStream) an.connect(ac.destination);
+    var buf = new Uint8Array(an.fftSize);
+    if (ac.state === 'suspended') ac.resume();
+    (function poll() {
+      an.getByteTimeDomainData(buf);
+      var sum = 0, i, v;
+      for (i = 0; i < buf.length; i++) { v = (buf[i] - 128) / 128; sum += v * v; }
+      var lvl = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+      extVoice = lvl; window.setEVASpeaking(lvl > 0.02);
+      requestAnimationFrame(poll);
+    })();
+  };
+  var boxW = document.createElement('canvas'); boxW.width = boxW.height = 32;
+  (function () {
+    var bw = boxW.getContext('2d');
+    bw.shadowColor = 'rgba(210,252,255,1)'; bw.shadowBlur = 8;
+    bw.fillStyle = 'rgba(240,255,255,1)'; bw.fillRect(10, 10, 12, 12);
+    bw.shadowBlur = 0; bw.fillStyle = '#ffffff'; bw.fillRect(12, 12, 8, 8);
+  })();
+  var coreWaveT = 9, bursts = [], nextTrickle = 0;
+  var packets = [], nextBurst = 0, coreFlash = 0;
+
+  var speaking = false, energy = 0, ang = 0, tilt = 0.35, last = performance.now();
+  var stage = document.getElementById('stage'), hint = document.getElementById('hint');
+  function toggle() { if (!SPEAK_FX) return; speaking = !speaking; hint.textContent = speaking ? 'EVA is speaking. Tap to stop' : 'Tap the orb to make EVA speak'; }
+  if (!SPEAK_FX) { hint.style.display = 'none'; stage.style.cursor = 'default'; stage.removeAttribute('role'); stage.removeAttribute('tabindex'); }
+
+  function frame(now) {
+    var dt = Math.min((now - last) / 1000, 0.05); last = now;
+    var time = now / 1000;
+    var target = 0; // no other speaking effects; only the swell and the speaking sphere react
+    energy += (target - energy) * 0.15;
+    if (!reduce) ang += dt * (0.2 + energy * 0.12);
+    swellAmp += ((speaking ? 1 : 0) - swellAmp) * 0.04; // eases in and out
+    var breathe = 1 + 0.012 * Math.sin(time * 1.4) + swellAmp * 0.035 * Math.sin(time * 2.1); // whole orb: a little bigger, a little smaller
+
+    ctx.clearRect(0, 0, S, S);
+    ctx.globalCompositeOperation = 'lighter';
+    var cx = S / 2, cy = S / 2, R = S * 0.235 * breathe;
+
+    // Core halo + solid core
+    var halo = ctx.createRadialGradient(cx, cy, R * 0.15, cx, cy, R * 1.0);
+    halo.addColorStop(0, 'rgba(0,255,255,' + (0.5 + energy * 0.1 + coreFlash * 0.3) + ')');
+    halo.addColorStop(1, 'rgba(0,255,255,0)');
+    ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(cx, cy, R * 1.0, 0, 6.283); ctx.fill();
+    var cr = R * (0.4 + energy * 0.015);
+    var core = ctx.createRadialGradient(cx, cy, 0, cx, cy, cr);
+    core.addColorStop(0, '#c8ffff'); core.addColorStop(0.7, '#3ff6f6'); core.addColorStop(1, '#00dfe8');
+    ctx.fillStyle = core; ctx.beginPath(); ctx.arc(cx, cy, cr, 0, 6.283); ctx.fill();
+
+    var ct = Math.cos(tilt), st = Math.sin(tilt);
+    ctx.lineCap = 'round';
+    layers.forEach(function (L) {
+      var la = ang * L.dir * L.spd, ca = Math.cos(la), sa = Math.sin(la), pts = L.pts, P = L.P;
+      for (var i = 0; i < pts.length; i++) {
+        var p = pts[i], j = reduce ? 1 : 1 + 0.012 * Math.sin(time * 1.6 + (p.ph || 0)) + energy * 0.008 * Math.sin(time * 6 + (p.ph || 0));
+        var x = p.x * j, y = p.y * j, z = p.z * j;
+        var x1 = x * ca + z * sa, z1 = -x * sa + z * ca;
+        var y2 = y * ct - z1 * st, z2 = y * st + z1 * ct;
+        var f = 1 / (1 - z2 * 0.18);
+        P[i] = [cx + x1 * R * f, cy + y2 * R * f, z2 / L.rad];
+      }
+      ctx.lineWidth = L.lw;
+      for (var e = 0; e < L.edges.length; e++) {
+        var A = P[L.edges[e][0]], B = P[L.edges[e][1]];
+        var al = L.base + 0.4 * ((A[2] + B[2]) * 0.5 + 1) * 0.5 + energy * 0.04;
+        ctx.strokeStyle = 'rgba(' + L.tint + ',' + al.toFixed(3) + ')';
+        ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke();
+      }
+      // Energy pulses
+      for (var u = 0; u < L.pulses.length; u++) {
+        var pl = L.pulses[u];
+        pl.t += pl.sp * dt * (1 + energy * 0.7);
+        if (pl.t >= 1) {
+          var nb = L.adj[pl.to], pick = nb[Math.floor(Math.random() * nb.length)];
+          pl.from = pl.to; pl.to = pick[1]; pl.t = 0;
+        }
+        var F = P[pl.from], T = P[pl.to];
+        var hx = F[0] + (T[0] - F[0]) * pl.t, hy = F[1] + (T[1] - F[1]) * pl.t;
+        var t0 = Math.max(0, pl.t - 0.4), tx = F[0] + (T[0] - F[0]) * t0, ty = F[1] + (T[1] - F[1]) * t0;
+        var pa = 0.55 + 0.45 * ((F[2] + T[2]) * 0.5 + 1) * 0.5;
+        var tg = ctx.createLinearGradient(tx, ty, hx, hy);
+        tg.addColorStop(0, 'rgba(0,255,255,0)'); tg.addColorStop(1, 'rgba(160,255,255,' + pa.toFixed(2) + ')');
+        ctx.strokeStyle = tg; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(hx, hy); ctx.stroke();
+        var hr = 7 + energy * 1.5, hg = ctx.createRadialGradient(hx, hy, 0, hx, hy, hr);
+        hg.addColorStop(0, 'rgba(255,255,255,' + pa.toFixed(2) + ')');
+        hg.addColorStop(0.35, 'rgba(90,255,255,' + (pa * 0.7).toFixed(2) + ')');
+        hg.addColorStop(1, 'rgba(0,255,255,0)');
+        ctx.fillStyle = hg; ctx.beginPath(); ctx.arc(hx, hy, hr, 0, 6.283); ctx.fill();
+      }
+      // Node sparkles
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      for (var s = 0; s < P.length; s += 3) ctx.fillRect(P[s][0] - 1, P[s][1] - 1, 2, 2);
+    });
+    // Inner shell to core threads
+    var IN = layers[0], OUT = layers[1];
+    ctx.lineWidth = 1.3;
+    for (var ck = 0; ck < coreIdx.length; ck++) {
+      var Bn = IN.P[coreIdx[ck]], cdx = Bn[0] - cx, cdy = Bn[1] - cy, cdl = Math.sqrt(cdx * cdx + cdy * cdy) || 1;
+      if (cdl < cr * 1.05) continue;
+      var ex = cx + cdx / cdl * cr * 0.92, ey = cy + cdy / cdl * cr * 0.92;
+      var cg = ctx.createLinearGradient(ex, ey, Bn[0], Bn[1]);
+      cg.addColorStop(0, 'rgba(190,255,255,0.8)'); cg.addColorStop(1, 'rgba(190,255,255,0.15)');
+      ctx.strokeStyle = cg; ctx.beginPath(); ctx.moveTo(ex, ey); ctx.lineTo(Bn[0], Bn[1]); ctx.stroke();
+    }
+    // Outer shell to inner shell threads (each follows its nearest inner node)
+    var maxD = R * 0.5, maxD2 = maxD * maxD;
+    function dist2(A, B) { var dx = A[0] - B[0], dy = A[1] - B[1], dz = (A[2] * OUT.rad - B[2] * IN.rad) * R; return dx * dx + dy * dy + dz * dz; }
+    for (var ol = 0; ol < outLinks.length; ol++) {
+      var lk = outLinks[ol], Ao = OUT.P[lk.i], bi = 0, bd = Infinity;
+      for (var ij = 0; ij < IN.P.length; ij++) { var dd = dist2(Ao, IN.P[ij]); if (dd < bd) { bd = dd; bi = ij; } }
+      var cur = lk.j < 0 ? Infinity : dist2(Ao, IN.P[lk.j]);
+      if (bd < cur * 0.6) { lk.j = bi; cur = bd; }
+      if (cur > maxD2) continue;
+      var Bi = IN.P[lk.j], la2 = 0.15 + 0.6 * (1 - Math.sqrt(cur) / maxD);
+      ctx.strokeStyle = 'rgba(200,255,255,' + la2.toFixed(2) + ')'; ctx.lineWidth = 1.1;
+      ctx.beginPath(); ctx.moveTo(Ao[0], Ao[1]); ctx.lineTo(Bi[0], Bi[1]); ctx.stroke();
+    }
+    // SPEAKING SPHERE (draw): `voice` (0 to 1) scales wave height, speed, size and brightness of the particles
+    var vt = !SPEAK_FX ? 0 : extVoice >= 0 ? extVoice : (speaking ? 0.5 + 0.3 * Math.sin(time * 2.0) + 0.15 * Math.sin(time * 3.3 + 1) : 0);
+    voice += (vt - voice) * 0.1;
+    var swA = 0.012 + 0.075 * voice, sca = Math.cos(-ang * 0.4), ssa = Math.sin(-ang * 0.4);
+    for (var spi = 0; spi < speakingSphere.length; spi++) {
+      var pt = speakingSphere[spi];
+      var wv = 0.5 * Math.sin(pt.y * 6 - time * 1.6) + 0.5 * Math.sin(pt.az * 4 + time * 1.1 + pt.y * 3) + voice * 0.8 * Math.sin(pt.pol * 8 - time * 2.6);
+      var rr2 = 1.17 * (1 + swA * wv), vx = pt.x * rr2, vy = pt.y * rr2, vz = pt.z * rr2;
+      var vx1 = vx * sca + vz * ssa, vz1 = -vx * ssa + vz * sca;
+      var vy2 = vy * ct - vz1 * st, vz2 = vy * st + vz1 * ct, vf = 1 / (1 - vz2 * 0.18);
+      var vd = 0.35 + 0.65 * (vz2 / 1.17 + 1) * 0.5, crest = Math.max(0, Math.min(1, 0.5 + 0.35 * wv));
+      var vs = pt.s * (2 + voice * 1.6 + crest) * vf * vd;
+      ctx.globalAlpha = Math.min(1, vd * (0.3 + 0.45 * crest + voice * 0.25));
+      ctx.drawImage(sprite, cx + vx1 * R * vf - vs, cy + vy2 * R * vf - vs, vs * 2, vs * 2);
+    }
+    ctx.globalAlpha = 1;
+    // Orbiting half rings of square particles, with wireframe spokes to the core
+    var rt = time, spAll = [];
+    halfRings.forEach(function (g, gi) {
+      g.th += g.sp * dt * (1 + energy * 0.6);
+      var sw = 0.25 * Math.sin(rt * 0.2 + gi * 2), rca = Math.cos(sw), rsa = Math.sin(sw);
+      var RP = function (v) {
+        var x1 = v[0] * rca + v[2] * rsa, z1 = -v[0] * rsa + v[2] * rca;
+        var y2 = v[1] * ct - z1 * st, z2 = v[1] * st + z1 * ct, f = 1 / (1 - z2 * 0.18);
+        return [cx + x1 * R * f, cy + y2 * R * f, z2, f];
+      };
+      g.clumps.forEach(function (c) { c.flash = Math.max(0, c.flash - dt * 1.6); c.cur = g.th + c.a; });
+      for (var ti = 0; ti < g.tiles.length; ti++) {
+        var tl = g.tiles[ti], cl = tl.c >= 0 ? g.clumps[tl.c] : null;
+        var q = RP(ringPos(g, g.r * (1 + tl.dr), cl ? cl.cur + tl.d : g.th + tl.a, tl.h));
+        var dp = 0.4 + 0.6 * (q[2] / g.r + 1) * 0.5, fl = cl ? cl.flash : 0;
+        var sz = 2.45 * (cl ? cl.t : 0.02) * R * q[3] * tl.s * (1 + fl * 0.35);
+        ctx.globalAlpha = Math.min(1, (cl ? 0.9 : 0.5) * dp * (0.85 + 0.15 * Math.sin(rt * 2.2 + tl.ph)) + fl * 0.3);
+        ctx.drawImage(box, q[0] - sz / 2, q[1] - sz / 2, sz, sz);
+      }
+      ctx.globalAlpha = 1;
+      var arrs = g.spokes.map(function (sp) {
+        var cc = g.clumps[sp.c], arr = [RP([0, 0, 0])];
+        sp.nodes.forEach(function (nd) { arr.push(RP(ringPos(g, g.r * nd.f * (1 + nd.jr), cc.cur + nd.ja, nd.hj))); });
+        arr.push(RP(ringPos(g, g.r, cc.cur, 0)));
+        return arr;
+      });
+      spAll.push(arrs);
+      ctx.lineWidth = 1.2;
+      arrs.forEach(function (arr) {
+        for (var m = 0; m < arr.length - 1; m++) {
+          var a = arr[m], b = arr[m + 1], al = 0.3 + 0.4 * ((a[2] + b[2]) / (2 * g.r) + 1) * 0.5;
+          ctx.strokeStyle = 'rgba(225,250,255,' + al.toFixed(2) + ')';
+          ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+          if (m > 0) { ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.fillRect(a[0] - 1, a[1] - 1, 2, 2); }
+        }
+      });
+      var maxL = R * 0.95;
+      ctx.lineWidth = 1;
+      for (var si = 0; si < arrs.length; si++) {
+        var pa2 = arrs[si], pb2 = arrs[(si + 1) % arrs.length];
+        if (pa2 === pb2) continue;
+        for (var lv = 2; lv < 6; lv++) {
+          [lv, lv + 1].forEach(function (lb) {
+            if (lb > 5) return;
+            var a = pa2[lv], b = pb2[lb], dx = a[0] - b[0], dy = a[1] - b[1], dl = Math.sqrt(dx * dx + dy * dy);
+            if (dl > maxL) return;
+            ctx.strokeStyle = 'rgba(210,248,255,' + (0.5 * (1 - dl / maxL) + 0.08).toFixed(2) + ')';
+            ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+          });
+        }
+      }
+    });
+    // Request and response: core sends data out, the rings answer back
+    coreFlash = Math.max(0, coreFlash - dt * 1.2);
+    if (time >= nextBurst) {
+      coreFlash = 1;
+      halfRings.forEach(function (g, gi) {
+        g.spokes.forEach(function (sp, si) {
+          for (var bq = 0; bq < 2; bq++) packets.push({ g: gi, s: si, t: 0, dir: 1, delay: Math.random() * 0.9 + bq * 0.3, sp: 0.5 + Math.random() * 0.2, big: true });
+        });
+      });
+      nextBurst = time + 5; coreWaveT = 0;
+    }
+    if (time >= nextTrickle && packets.length < 150) {
+      var tg2 = halfRings[Math.floor(Math.random() * halfRings.length)];
+      packets.push({ g: halfRings.indexOf(tg2), s: Math.floor(Math.random() * tg2.spokes.length), t: 0, dir: 1, delay: 0, sp: 0.55 + Math.random() * 0.25, big: false });
+      nextTrickle = time + 0.4 * (0.6 + Math.random() * 0.8);
+    }
+    for (var pi = packets.length - 1; pi >= 0; pi--) {
+      var pk = packets[pi];
+      if (pk.delay > 0) { pk.delay -= dt; continue; }
+      pk.t += pk.dir * pk.sp * dt * (1 + energy * 0.5);
+      if (pk.dir > 0 && pk.t >= 1) {
+        var hg2 = halfRings[pk.g];
+        hg2.clumps[hg2.spokes[pk.s].c].flash = 1;
+        var ea = spAll[pk.g][pk.s], ep = ea[ea.length - 1]; bursts.push({ x: ep[0], y: ep[1], t: 0, w: pk.big ? 1 : 0.5 });
+        if (pk.big || Math.random() < 0.5) packets.push({ g: pk.g, s: pk.s, t: 1, dir: -1, delay: 0.25 + Math.random() * 0.3, sp: 0.45 + Math.random() * 0.2, big: pk.big });
+        packets.splice(pi, 1); continue;
+      }
+      if (pk.dir < 0 && pk.t <= 0) { coreFlash = Math.min(1, coreFlash + 0.2); if (pk.big && coreWaveT > 0.7) coreWaveT = 0; packets.splice(pi, 1); continue; }
+      var arr2 = spAll[pk.g][pk.s], big = pk.big, K = big ? 8 : 5, trail = pk.dir > 0 ? 0.04 : 0.05;
+      // lit-up wire behind the head of the data train
+      var tailT = pk.t - pk.dir * trail * K * 0.9, wi2, wp;
+      ctx.beginPath();
+      for (wi2 = 0; wi2 <= 8; wi2++) { wp = posAt(arr2, tailT + (pk.t - tailT) * wi2 / 8); if (wi2 === 0) ctx.moveTo(wp[0], wp[1]); else ctx.lineTo(wp[0], wp[1]); }
+      ctx.strokeStyle = pk.dir > 0 ? 'rgba(0,229,255,0.12)' : 'rgba(235,252,255,0.14)'; ctx.lineWidth = pk.dir > 0 ? 4 : 5; ctx.stroke();
+      ctx.strokeStyle = pk.dir > 0 ? 'rgba(160,250,255,0.3)' : 'rgba(255,255,255,0.38)'; ctx.lineWidth = 1.4; ctx.stroke();
+      // train of square data bits, fading toward the tail (cyan going out, white coming back)
+      var spr = pk.dir > 0 ? box : boxW, bj, bp, bsz;
+      for (bj = 0; bj < K; bj++) {
+        bp = posAt(arr2, pk.t - pk.dir * bj * trail);
+        bsz = (pk.dir > 0 ? 13 : 16) * (1 - bj / (K + 1)) * (bj % 2 ? 0.75 : 1) * (big ? 1.1 : 0.85);
+        ctx.globalAlpha = 0.55 * (1 - bj / (K + 0.5));
+        ctx.drawImage(spr, bp[0] - bsz / 2, bp[1] - bsz / 2, bsz, bsz);
+      }
+      ctx.globalAlpha = 1;
+      
+      
+      
+    }
+    // Ring-arrival bursts
+    coreWaveT += dt;
+    for (var bu = bursts.length - 1; bu >= 0; bu--) {
+      var bb = bursts[bu]; bb.t += dt * 1.8;
+      if (bb.t >= 1) { bursts.splice(bu, 1); continue; }
+      ctx.strokeStyle = 'rgba(200,252,255,' + ((1 - bb.t) * 0.4 * bb.w).toFixed(2) + ')'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(bb.x, bb.y, 10 + 38 * bb.t * bb.w, 0, 6.2832); ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

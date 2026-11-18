@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from typing import Deque, List, Tuple
+from typing import Deque, List, Optional, Tuple
 
 from eva.common.logging_setup import get_logger
 from .brain_settings import BrainSettings
@@ -21,6 +21,27 @@ from .brain_settings import BrainSettings
 log = get_logger("eva.brain.gateway")
 
 Message = Tuple[str, str]  # (role, text) where role is "user" or "model"
+
+
+def with_history(
+    system_prompt: str,
+    current_text: str,
+    history=None,
+    logger=None,
+) -> Tuple[str, List[Message]]:
+    """Attach session history (converted to gateway roles) and context-only rule."""
+    if history is None:
+        return system_prompt, [("user", current_text)]
+    from eva.memory.session_history import with_note
+
+    role_map = {"user": "user", "assistant": "model"}
+    prior: List[Message] = [
+        (role_map.get(m["role"], m["role"]), m["content"])
+        for m in history.messages()
+    ]
+    prompt = with_note(system_prompt)
+    (logger or log).info("History sent: %d turns, %d chars", *history.last_stats)
+    return prompt, prior + [("user", current_text)]
 
 
 class GatewayError(Exception):
@@ -74,21 +95,32 @@ class GeminiGateway(BaseGateway):
         self._urlopen = _urlopen or kw.get("urlopen")
         self._sleep = _sleep or kw.get("sleep")
 
-    def generate(self, system_prompt: str, messages: List[Message]) -> str:
+    def generate(
+        self,
+        system_prompt: str,
+        messages: List[Message],
+        *,
+        response_mime_type: Optional[str] = "application/json",
+        temperature: Optional[float] = None,
+        max_output_tokens: Optional[int] = None,
+    ) -> str:
         if not self.s.api_key:
             raise GatewayUnavailable("GEMINI_API_KEY is not set")
         if not self._guard.try_acquire():
             raise GatewayRateLimited("local rate guard: too many requests this minute")
 
+        gen_cfg = {
+            "temperature": self.s.temperature if temperature is None else temperature,
+            "maxOutputTokens": self.s.max_output_tokens if max_output_tokens is None else max_output_tokens,
+        }
+        if response_mime_type:
+            gen_cfg["responseMimeType"] = response_mime_type
+
         url = f"{self.s.base_url}/models/{self.s.model}:generateContent"
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": r, "parts": [{"text": t}]} for r, t in messages],
-            "generationConfig": {
-                "temperature": self.s.temperature,
-                "maxOutputTokens": self.s.max_output_tokens,
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": gen_cfg,
         }
         data = json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/json", "x-goog-api-key": self.s.api_key}

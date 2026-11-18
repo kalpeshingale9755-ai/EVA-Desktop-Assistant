@@ -111,13 +111,22 @@ class PlannerTests(unittest.TestCase):
         self.assertIn("cannot see web pages", prompt)
         self.assertNotIn("close_app", prompt)
 
-    def test_history_only_in_conversation_mode(self):
+    def test_session_history_used_in_conversation_and_command_mode(self):
+        from eva.memory.session_history import HISTORY_NOTE, SessionHistory
         chat = {"kind": "chat", "steps": [], "confidence": 1, "reply": "Sure."}
         p, gw = self.make(chat)
-        p.plan("hello", "CONVERSATION_MODE")
-        p.plan("and now?", "CONVERSATION_MODE")
+        h = SessionHistory()
+        h.record("hello", "Hi there.", "CONVERSATION_MODE", "SUCCESS", "chat")
+        p.plan("and now?", "CONVERSATION_MODE", history=h)
+        self.assertEqual(gw.calls[0][1], [
+            ("user", "hello"),
+            ("model", "Hi there."),
+            ("user", "and now?"),
+        ])
+        self.assertIn(HISTORY_NOTE, gw.calls[0][0])
+        p.plan("open notepad", "COMMAND_MODE", history=h)
         self.assertEqual(len(gw.calls[1][1]), 3)
-        p.plan("open notepad", "COMMAND_MODE")
+        p.plan("no history arg", "CONVERSATION_MODE")
         self.assertEqual(len(gw.calls[2][1]), 1)
 
 

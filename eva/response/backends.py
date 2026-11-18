@@ -12,11 +12,20 @@ import os
 import tempfile
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from .tts_settings import TTSSettings
 
 log = logging.getLogger("eva.response.backends")
+
+
+def _safe_bridge_call(bridge, method: str, *args) -> None:
+    if bridge is None:
+        return
+    try:
+        getattr(bridge, method)(*args)
+    except Exception:  # noqa: BLE001
+        log.exception("voice bridge %s failed", method)
 
 
 class TTSBackend:
@@ -44,18 +53,26 @@ class _MciPlayer:
             raise RuntimeError(f"MCI error {err} for: {command}")
         return buf.value
 
-    def play(self, path: str, stop_event: threading.Event, max_seconds: float = 180.0) -> None:
+    def play(
+        self,
+        path: str,
+        stop_event: threading.Event,
+        max_seconds: float = 180.0,
+        on_play: Optional[Callable[[], None]] = None,
+    ) -> None:
         a = self._alias
         self._send(f'open "{path}" type mpegvideo alias {a}')
         try:
             self._send(f"play {a}")
+            if on_play is not None:
+                on_play()
             started = time.monotonic()
             while not stop_event.is_set():
                 if time.monotonic() - started > max_seconds:
                     break
                 if self._send(f"status {a} mode") != "playing":
                     break
-                time.sleep(0.05)
+                stop_event.wait(0.05)
         finally:
             for cmd in (f"stop {a}", f"close {a}"):
                 try:
@@ -67,8 +84,9 @@ class _MciPlayer:
 class EdgeTTSBackend(TTSBackend):
     name = "edge-tts"
 
-    def __init__(self, settings: TTSSettings) -> None:
+    def __init__(self, settings: TTSSettings, voice_bridge=None) -> None:
         self._s = settings
+        self._voice_bridge = voice_bridge
 
     async def _synthesize(self, text: str, path: str) -> None:
         import edge_tts
@@ -81,6 +99,28 @@ class EdgeTTSBackend(TTSBackend):
         )
         await comm.save(path)
 
+    def _play_with_bridge(self, path: str, stop_event: threading.Event) -> None:
+        if self._voice_bridge is None:
+            _MciPlayer().play(path, stop_event)
+            return
+        from eva.ui.voice_level import build_timeline
+
+        timeline = build_timeline(path)
+        if stop_event.is_set():
+            return
+        started = False
+
+        def on_play() -> None:
+            nonlocal started
+            started = True
+            _safe_bridge_call(self._voice_bridge, "speaking_started", timeline)
+
+        try:
+            _MciPlayer().play(path, stop_event, on_play=on_play)
+        finally:
+            if started:
+                _safe_bridge_call(self._voice_bridge, "speaking_finished")
+
     def speak(self, text: str, stop_event: threading.Event) -> None:
         fd, path = tempfile.mkstemp(prefix="eva_tts_", suffix=".mp3")
         os.close(fd)
@@ -92,7 +132,7 @@ class EdgeTTSBackend(TTSBackend):
                 return
             if os.path.getsize(path) == 0:
                 raise RuntimeError("edge-tts produced an empty file")
-            _MciPlayer().play(path, stop_event)
+            self._play_with_bridge(path, stop_event)
         finally:
             try:
                 os.remove(path)
@@ -103,8 +143,9 @@ class EdgeTTSBackend(TTSBackend):
 class Pyttsx3Backend(TTSBackend):
     name = "pyttsx3"
 
-    def __init__(self, settings: TTSSettings) -> None:
+    def __init__(self, settings: TTSSettings, voice_bridge=None) -> None:
         self._s = settings
+        self._voice_bridge = voice_bridge
         self._engine: Optional[object] = None
 
     def _pick_voice(self, engine) -> None:
@@ -126,7 +167,14 @@ class Pyttsx3Backend(TTSBackend):
             self._pick_voice(engine)
             engine.setProperty("rate", self._s.fallback_rate)
             engine.say(text)
-            engine.runAndWait()
+            if self._voice_bridge is not None:
+                _safe_bridge_call(self._voice_bridge, "speaking_started", None)
+                try:
+                    engine.runAndWait()
+                finally:
+                    _safe_bridge_call(self._voice_bridge, "speaking_finished")
+            else:
+                engine.runAndWait()
         finally:
             self._engine = None
             try:

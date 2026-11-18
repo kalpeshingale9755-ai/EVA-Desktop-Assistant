@@ -10,13 +10,12 @@ both use the same rate guard:  gateway = make_gateway(settings)
 from __future__ import annotations
 
 import logging
-from collections import deque
-from typing import Deque, Dict, Optional
+from typing import Dict, Optional
 
 from eva.brain.brain_settings import BrainSettings
 from eva.brain.brain_types import BrainStatus
 from eva.brain.gateway import (BaseGateway, GatewayBadResponse, GatewayError, GatewayRateLimited,
-                               GatewayTimeout, GatewayUnavailable, make_gateway)
+                               GatewayTimeout, GatewayUnavailable, make_gateway, with_history)
 from eva.brain.interpreter import InterpretError
 from eva.brain.specs import CapabilitySpec, default_specs
 
@@ -41,17 +40,20 @@ class Planner:
     def __init__(self, settings: Optional[BrainSettings] = None,
                  gateway: Optional[BaseGateway] = None,
                  specs: Optional[Dict[str, CapabilitySpec]] = None,
-                 plan_settings: Optional[PlanSettings] = None):
+                 plan_settings: Optional[PlanSettings] = None,
+                 history=None):
         self.settings = settings or BrainSettings.from_env()
         self.plan_settings = plan_settings or PlanSettings()
         self.specs = specs if specs is not None else {**default_specs(), **web_specs()}
         self._gateway = gateway
-        self._history: Deque[tuple] = deque(maxlen=self.settings.history_turns * 2)
+        self._history = history
 
     def clear_history(self) -> None:
-        self._history.clear()
+        if self._history is not None:
+            self._history.end_session()
 
-    def plan(self, text: str, mode: str = "COMMAND_MODE") -> PlanResult:
+    def plan(self, text: str, mode: str = "COMMAND_MODE", history=None,
+             current_text: Optional[str] = None) -> PlanResult:
         text = (text or "").strip()[: self.settings.max_input_chars]
         if not text:
             return self._fail(BrainStatus.REJECTED, "empty input")
@@ -60,10 +62,15 @@ class Planner:
         try:
             if self._gateway is None:
                 self._gateway = make_gateway(self.settings)
-            history = list(self._history) if mode == "CONVERSATION_MODE" else []
-            raw = self._gateway.generate(
+            active_history = history if history is not None else self._history
+            user_msg = ((current_text if current_text is not None else text) or "").strip()[: self.settings.max_input_chars] or text
+            system_prompt, messages = with_history(
                 build_plan_prompt(self.specs, mode, self.plan_settings.max_steps),
-                history + [("user", text)])
+                user_msg,
+                active_history,
+                logger=log,
+            )
+            raw = self._gateway.generate(system_prompt, messages)
             kind, reply, steps, needs_conf = interpret_plan(
                 raw, self.specs, self.settings.min_confidence, self.plan_settings.max_steps)
         except GatewayRateLimited as exc:
@@ -82,9 +89,6 @@ class Planner:
             log.exception("unexpected planner error")
             return self._fail(BrainStatus.ERROR, f"unexpected: {type(exc).__name__}")
 
-        if mode == "CONVERSATION_MODE" and kind == "chat":
-            self._history.append(("user", text))
-            self._history.append(("model", reply))
         log.info("plan ok kind=%s steps=%s", kind, [s.capability for s in steps])
         return PlanResult(BrainStatus.OK, kind=kind, reply=reply, steps=steps,
                           needs_confirmation=needs_conf)

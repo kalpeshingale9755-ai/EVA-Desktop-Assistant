@@ -138,14 +138,23 @@ class BrainTests(unittest.TestCase):
         b.think("a" * 5000)
         self.assertEqual(len(b._gateway.calls[0][1][-1][1]), s.max_input_chars)
 
-    def test_history_only_in_conversation_mode(self):
+    def test_session_history_used_in_conversation_and_command_mode(self):
+        from eva.memory.session_history import HISTORY_NOTE, SessionHistory
         chat = {"kind": "chat", "capability": None, "args": {}, "confidence": 1, "reply": "Sure."}
         b, _ = brain_with(chat)
-        b.think("hello", mode="CONVERSATION_MODE")
-        b.think("and now?", mode="CONVERSATION_MODE")
-        self.assertEqual(len(b._gateway.calls[1][1]), 3)   # user, model, user
-        b.think("open notepad", mode="COMMAND_MODE")
-        self.assertEqual(len(b._gateway.calls[2][1]), 1)   # no history in command mode
+        h = SessionHistory()
+        h.record("hello", "Hi there.", "CONVERSATION_MODE", "SUCCESS", "chat")
+        b.think("and now?", mode="CONVERSATION_MODE", history=h)
+        self.assertEqual(b._gateway.calls[0][1], [
+            ("user", "hello"),
+            ("model", "Hi there."),
+            ("user", "and now?"),
+        ])
+        self.assertIn(HISTORY_NOTE, b._gateway.calls[0][0])
+        b.think("open notepad", mode="COMMAND_MODE", history=h)
+        self.assertEqual(len(b._gateway.calls[1][1]), 3)
+        b.think("no history arg", mode="CONVERSATION_MODE")
+        self.assertEqual(len(b._gateway.calls[2][1]), 1)
 
     def test_prompt_lists_only_given_capabilities(self):
         b, _ = brain_with({"kind": "unknown", "capability": None, "args": {}, "confidence": 0, "reply": "No."})

@@ -30,10 +30,12 @@ class Speaker:
         on_start: Optional[Callable[[], None]] = None,
         on_end: Optional[Callable[[], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
+        voice_bridge=None,
     ) -> None:
         self.settings = settings or TTSSettings()
         self._backends = list(backends)
         self._on_start, self._on_end, self._on_error = on_start, on_end, on_error
+        self._voice_bridge = voice_bridge
 
         self._q: "queue.Queue[object]" = queue.Queue()
         self._lock = threading.Lock()
@@ -88,6 +90,8 @@ class Speaker:
             self._pending -= drained
         if ev is not None:
             ev.set()
+            if self._voice_bridge is not None:
+                self._safe_call(self._voice_bridge.speaking_finished)
         if backend is not None:
             try:
                 backend.interrupt()
@@ -193,14 +197,19 @@ def build_default_speaker(
     on_start=None,
     on_end=None,
     on_error=None,
+    voice_bridge=None,
 ) -> Speaker:
     s = settings or TTSSettings()
     sp = Speaker(
-        [EdgeTTSBackend(s), Pyttsx3Backend(s)],
+        [
+            EdgeTTSBackend(s, voice_bridge=voice_bridge),
+            Pyttsx3Backend(s, voice_bridge=voice_bridge),
+        ],
         s,
         on_start=on_start,
         on_end=on_end,
         on_error=on_error,
+        voice_bridge=voice_bridge,
     )
     sp.start()
     return sp

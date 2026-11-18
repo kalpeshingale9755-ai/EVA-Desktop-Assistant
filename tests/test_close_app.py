@@ -308,7 +308,7 @@ class CoreIntegrationTests(unittest.TestCase):
         register_default_capabilities(reg, probe=FakeProbe(), app_settings=AppSettings(data_dir=tmp.name),
                                       refresh_apps=False)
         self.assertEqual(reg.names(), ["open_app", "open_file", "close_app", "open_url", "web_search",
-                                       "tell_time", "tell_date", "battery_status",
+                                       "site_search", "tell_time", "tell_date", "battery_status",
                                        "volume_up", "volume_down", "volume_mute", "take_screenshot"])
         for phrase, expected in [("close notepad", "close_app"), ("close spotify", "close_app"),
                                  ("close this", "close_app"), ("what time is it", "tell_time")]:
