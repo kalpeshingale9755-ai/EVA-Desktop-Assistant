@@ -25,6 +25,7 @@ from eva.ui.orb_voice_bridge import OrbVoiceBridge
 
 from . import theme as T
 from .panels import ActivityPanel, InputBar, LastTaskPanel, StatusPanel, SystemPanel, TranscriptPanel
+from .subtitle_widget import SubtitleBar, SubtitleBridge
 
 # True: the orb page is transparent so the HUD background shows through.
 # If the orb area shows a solid box on your machine, set this to False.
@@ -59,6 +60,8 @@ class HudWindow(QWidget):
         self.transcript = TranscriptPanel()
         self.activity = ActivityPanel()
         self.input_bar = InputBar()
+        self.subtitle_bar = SubtitleBar(self, color="#3ff6f6")
+        self.subtitles = SubtitleBridge(self.subtitle_bar, parent=self)
         self.orb = OrbWidget(transparent=ORB_TRANSPARENT)
         self.orb.setMinimumSize(300, 300)
         self.voice_bridge = OrbVoiceBridge(self.orb, self)
@@ -82,6 +85,7 @@ class HudWindow(QWidget):
         center.setSpacing(4)
         center.addWidget(self.orb, 1)
         center.addWidget(self.state_label)
+        center.addWidget(self.subtitle_bar)
 
         right = QVBoxLayout()
         right.setSpacing(14)

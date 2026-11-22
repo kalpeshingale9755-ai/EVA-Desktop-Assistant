@@ -41,6 +41,7 @@ class MainWindow(QMainWindow):
         # Expose widgets / aliases for backwards compatibility
         self.orb = self.hud.orb
         self.voice_bridge = self.hud.voice_bridge
+        self.subtitles = getattr(self.hud, "subtitles", None)
         self.text_input = self.hud.input_bar.edit
         self.state_label = QLabel(STATE_TEXT[states.state])
 

@@ -35,6 +35,7 @@ from eva.capabilities.quick_actions import (
 )
 from eva.capabilities.site_search import parse_site_search
 from eva.core.settings import CoreSettings
+from eva.response.engine import ResponseEngine
 from eva.memory.habit_commands import HabitAssistant
 from eva.memory.habits import HabitTracker
 from eva.memory.memory_chat import MemoryChat
@@ -155,6 +156,7 @@ class CoreResult:
     reason: str                   # short code, for logs and tests
     capability: str | None = None
     seconds: float = 0.0
+    silent: bool = False
 
 
 def run_with_timeout(fn: Callable[[], object], timeout: float):
@@ -227,6 +229,7 @@ class EvaCore:
         history: SessionHistory | None = None,
         habits: HabitTracker | None = None,
         habit_assistant: HabitAssistant | None = None,
+        response: ResponseEngine | None = None,
     ) -> None:
         self.registry = registry if registry is not None else CapabilityRegistry()
         self.settings = settings or CoreSettings()
@@ -235,6 +238,7 @@ class EvaCore:
         self._confirm = confirm
         self._cancel_event = cancel_event
         self._plan_settings = plan_settings or PlanSettings()
+        self.response = response if response is not None else ResponseEngine(speak=lambda t: True)
 
         b_settings: BrainSettings | None = None
         gateway = None
@@ -280,9 +284,34 @@ class EvaCore:
     def end_session(self) -> None:
         self.history.end_session()
 
+    def close(self) -> None:
+        self.response.close()
+
     def cancel(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
+
+    def say(
+        self,
+        text: str,
+        outcome: str = "SUCCESS",
+        source: str = "action",
+        reason: str = "",
+        details: str = "",
+        shorten: bool | None = None,
+        wait: bool = True,
+        interrupt: bool = False,
+    ):
+        return self.response.say(
+            text,
+            outcome=outcome,
+            source=source,
+            reason=reason,
+            details=details,
+            shorten=shorten,
+            wait=wait,
+            interrupt=interrupt,
+        )
 
     # ---- public ---------------------------------------------------------------
     def handle(self, request: RequestObject, cancel: threading.Event | None = None) -> CoreResult:
@@ -328,6 +357,19 @@ class EvaCore:
             if request.confidence is not None and request.confidence < min_conf:
                 return self._result(request, TaskOutcome.FAILED, "low_confidence",
                                     "I'm not sure I heard that right. Please say it again.")
+
+        # Voice control commands first ("stop" while speaking, "continue" / "no" after long chat)
+        ctl = self.response.handle_control(getattr(request, "text", None) or request.clean_text)
+        if ctl is not None:
+            outcome = getattr(TaskOutcome, ctl.get("outcome", "SUCCESS"), TaskOutcome.SUCCESS)
+            return CoreResult(
+                request_id=request.request_id,
+                outcome=outcome,
+                reply=ctl.get("message", ""),
+                reason="response",
+                capability=ctl.get("capability", "response"),
+                silent=bool(ctl.get("silent", True)),
+            )
 
         # (a0) habit commands before memory commands
         hab = self.habit_assistant.handle(request.clean_text)

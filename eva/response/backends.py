@@ -90,10 +90,16 @@ class EdgeTTSBackend(TTSBackend):
 
     async def _synthesize(self, text: str, path: str) -> None:
         import edge_tts
+        from eva.response.language import choose_edge_voice
 
-        comm = edge_tts.Communicate(
+        voice = choose_edge_voice(
             text,
             self._s.edge_voice,
+            getattr(self._s, "hindi_edge_voice", "hi-IN-SwaraNeural"),
+        )
+        comm = edge_tts.Communicate(
+            text,
+            voice,
             rate=self._s.edge_rate,
             volume=self._s.edge_volume,
         )

@@ -8,6 +8,7 @@ class TTSSettings:
 
     # Main voice (online, edge-tts)
     edge_voice: str = "en-IN-NeerjaNeural"
+    hindi_edge_voice: str = "hi-IN-SwaraNeural"
     edge_rate: str = "+0%"        # example: "+10%" faster, "-10%" slower
     edge_volume: str = "+0%"
     edge_timeout_s: float = 8.0   # if synthesis takes longer, use fallback

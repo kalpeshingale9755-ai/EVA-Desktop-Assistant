@@ -14,6 +14,7 @@ from eva.common.logging_setup import get_logger
 from eva.core.core import CoreResult, EvaCore
 from eva.core.registry import CapabilityRegistry
 from eva.core.settings import CoreSettings
+from eva.response.engine import ResponseEngine
 from eva.understanding.request import RequestObject
 
 log = get_logger("eva.core.runner")
@@ -26,9 +27,10 @@ class CoreRunner(QObject):
 
     def __init__(self, registry: CapabilityRegistry | None = None,
                  settings: CoreSettings | None = None,
+                 response: ResponseEngine | None = None,
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self.core = EvaCore(registry, settings, on_state=self.state_changed.emit)
+        self.core = EvaCore(registry, settings, on_state=self.state_changed.emit, response=response)
         self._queue: "queue.Queue[object]" = queue.Queue()
         self._thread = threading.Thread(target=self._work, name="eva-core", daemon=True)
         self._thread.start()

@@ -626,5 +626,56 @@ class HabitsIntegrationTests(unittest.TestCase):
             self.assertNotIn("site:tool", tracker.counters())
 
 
+class ResponseEngineIntegrationTests(unittest.TestCase):
+    def test_control_stop_while_speaking_returns_silent(self):
+        spoken = []
+        stopped = []
+        from eva.response.engine import ResponseEngine
+        engine = ResponseEngine(speak=lambda t: (spoken.append(t), True)[1],
+                                stop=lambda: stopped.append(True))
+        try:
+            core, _ = make_core(response=engine)
+            engine._speaking = True
+            res = core.handle(req("stop"))
+            self.assertTrue(res.silent)
+            self.assertEqual(res.reply, "")
+            self.assertEqual(res.reason, "response")
+            self.assertEqual(res.outcome, TaskOutcome.SUCCESS)
+            self.assertTrue(stopped)
+        finally:
+            engine.close()
+
+    def test_control_stop_when_idle_does_not_intercept(self):
+        from eva.response.engine import ResponseEngine
+        engine = ResponseEngine(speak=lambda t: True)
+        try:
+            core, _ = make_core(response=engine)
+            res = core.handle(req("stop learning"))
+            self.assertEqual(res.reason, "habits")
+            self.assertFalse(res.silent)
+        finally:
+            engine.close()
+
+    def test_control_continue_after_long_chat(self):
+        spoken = []
+        from eva.response.engine import ResponseEngine
+        engine = ResponseEngine(speak=lambda t: (spoken.append(t), True)[1])
+        try:
+            core, _ = make_core(response=engine)
+            long_text = "First sentence here. Second sentence here. Third sentence here. Fourth sentence here. Fifth sentence here."
+            res = core.say(long_text, source="chat", wait=True)
+            self.assertTrue(res.shortened)
+            self.assertIn("Want me to continue?", res.text)
+            self.assertEqual(len(spoken), 1)
+
+            ctl_res = core.handle(req("continue"))
+            self.assertTrue(ctl_res.silent)
+            self.assertEqual(ctl_res.reason, "response")
+            self.assertEqual(len(spoken), 2)
+            self.assertIn("Fourth sentence", spoken[1])
+        finally:
+            engine.close()
+
+
 if __name__ == "__main__":
     unittest.main()

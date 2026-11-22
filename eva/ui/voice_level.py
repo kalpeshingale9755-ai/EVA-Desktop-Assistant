@@ -42,6 +42,7 @@ def decode_audio_to_mono(audio: Union[bytes, str]):
         return [s / 32768.0 for s in d.samples], d.sample_rate
     except ImportError:
         pass
+    # pyrefly: ignore[missing-import]
     from pydub import AudioSegment  # second chance; needs ffmpeg for mp3
     import io
     seg = (AudioSegment.from_file(io.BytesIO(audio)) if isinstance(audio, (bytes, bytearray))

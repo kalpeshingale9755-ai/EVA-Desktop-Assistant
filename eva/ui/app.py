@@ -4,6 +4,7 @@ import sys
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
+from eva.audio.earcons import Earcons
 from eva.common.config import load_config
 from eva.common.logging_setup import get_logger
 from eva.capabilities.defaults import register_default_capabilities
@@ -11,6 +12,7 @@ from eva.common.types import InterfaceState
 from eva.core.runner import CoreRunner
 from eva.input.voice_service import VoiceInputService
 from eva.input.voice_settings import VoiceSettings
+from eva.response.engine import ResponseEngine
 from eva.response.speaker import build_default_speaker
 from eva.understanding.request import InputSource
 from eva.understanding.understand import is_wake_only, understand
@@ -50,17 +52,40 @@ def run_app() -> int:
     )
     app.aboutToQuit.connect(speaker.shutdown)
 
+    def blocking_speak(text: str) -> bool:
+        try:
+            if not speaker.speak(text):
+                return False
+            return speaker.wait_idle()
+        finally:
+            if hasattr(window, "subtitles") and window.subtitles is not None:
+                window.subtitles.speaking_finished()
+
+    subtitles = getattr(window, "subtitles", None)
+    on_text = subtitles.speaking_started if subtitles is not None else None
+    response = ResponseEngine(speak=blocking_speak, stop=speaker.stop, on_text=on_text)
+    app.aboutToQuit.connect(response.close)
+
     # EVA Core: decides what to do and returns an outcome. It runs on its own thread.
-    core_runner = CoreRunner(parent=app)
+    core_runner = CoreRunner(response=response, parent=app)
     register_default_capabilities(core_runner.registry)
     core_runner.state_changed.connect(lambda state: states.set_state(state))
     app.aboutToQuit.connect(core_runner.end_session)
     app.aboutToQuit.connect(core_runner.shutdown)
 
     def on_core_result(request, result) -> None:
-        window.show_understood(result.reply)
-        if request.source is InputSource.VOICE:
-            speaker.speak(result.reply)
+        if not getattr(result, "silent", False) and result.reply:
+            window.show_understood(result.reply)
+        if request.source is InputSource.VOICE and not getattr(result, "silent", False) and result.reply:
+            outcome_val = result.outcome.value if hasattr(result.outcome, "value") else str(result.outcome)
+            source_val = "chat" if result.reason == "chat" else "action"
+            response.say(
+                result.reply,
+                outcome=outcome_val,
+                source=source_val,
+                reason=result.reason,
+                wait=False,
+            )
         if result.reason == "internal_error":   # let the red ERROR state fade away
             QTimer.singleShot(
                 2000,
@@ -77,7 +102,7 @@ def run_app() -> int:
         clean_norm = " ".join((raw_text or "").lower().split()).strip(" .,!?")
         if clean_norm in ("stop", "cancel", "eva stop", "eva cancel", "hey eva stop", "hey eva cancel"):
             core_runner.cancel()
-            speaker.stop()
+            response.stop()
         request = understand(raw_text, source, confidence, force_command=force_command)
         if request is None:
             window.show_understood("Nothing to do.")
@@ -93,13 +118,18 @@ def run_app() -> int:
 
     window.text_submitted.connect(lambda text: handle_input(text, InputSource.TEXT))
 
+    # Sound effects (earcons)
+    earcons = Earcons()
+    earcons.ensure_files()
+    app.aboutToQuit.connect(lambda: earcons.play("sleep"))
+
     # Voice: hotkey -> record -> speech-to-text -> same handler as typed text.
     voice_settings = VoiceSettings()
-    voice = VoiceInputService(states, voice_settings, speaker=speaker)
+    voice = VoiceInputService(states, voice_settings, speaker=speaker, response=response, earcons=earcons)
 
     def on_voice_text(text: str, conf: float | None = None) -> None:
         if is_wake_only(text):
-            voice.wake_ack()      # "Yes boss." then EVA listens for the command by herself
+            voice.wake_ack()      # plays wake chime, then "Yes boss." then EVA listens for the command
             return
         handle_input(text, InputSource.VOICE, conf)   # EVA Core replies and speaks
 
@@ -113,6 +143,7 @@ def run_app() -> int:
         voice.notify_speech_ended()        # may start the command listening after "Yes boss."
         if states.state == InterfaceState.RESPONDING and not voice.ack_active:
             states.set_state(InterfaceState.BACKGROUND)
+            earcons.play("sleep")
 
     bridge.speech_ended.connect(on_speech_ended)
     voice.message.connect(window.show_understood)

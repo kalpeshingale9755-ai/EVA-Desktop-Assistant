@@ -12,6 +12,7 @@ from eva.common.types import InterfaceState
 from eva.core.runner import CoreRunner
 from eva.input.voice_service import VoiceInputService
 from eva.input.voice_settings import VoiceSettings
+from eva.response.engine import ResponseEngine
 from eva.response.speaker import build_default_speaker
 from eva.understanding.request import InputSource
 from eva.understanding.understand import is_wake_only, understand
@@ -57,22 +58,39 @@ def run_app() -> int:
     )
     app.aboutToQuit.connect(speaker.shutdown)
 
+    def blocking_speak(text: str) -> bool:
+        if not speaker.speak(text):
+            return False
+        return speaker.wait_idle()
+
+    response = ResponseEngine(speak=blocking_speak, stop=speaker.stop)
+    app.aboutToQuit.connect(response.close)
+
     # EVA Core: decides what to do and returns an outcome. It runs on its own thread.
-    core_runner = CoreRunner(parent=app)
+    core_runner = CoreRunner(response=response, parent=app)
     register_default_capabilities(core_runner.registry)
     core_runner.state_changed.connect(lambda state: states.set_state(state))
     app.aboutToQuit.connect(core_runner.end_session)
     app.aboutToQuit.connect(core_runner.shutdown)
 
     def on_core_result(request, result) -> None:
-        window.show_understood(result.reply)
-        window.hud.add_transcript("eva", result.reply)
-        task_label = (request.clean_text if request and request.clean_text else getattr(result, "capability", None)) or "task"
-        outcome_val = getattr(result.outcome, "value", str(result.outcome))
-        window.hud.set_last_task(task_label, outcome_val)
+        if not getattr(result, "silent", False) and result.reply:
+            window.show_understood(result.reply)
+            window.hud.add_transcript("eva", result.reply)
+            task_label = (request.clean_text if request and request.clean_text else getattr(result, "capability", None)) or "task"
+            outcome_val = getattr(result.outcome, "value", str(result.outcome))
+            window.hud.set_last_task(task_label, outcome_val)
 
-        if request.source is InputSource.VOICE:
-            speaker.speak(result.reply)
+        if request.source is InputSource.VOICE and not getattr(result, "silent", False) and result.reply:
+            outcome_val = result.outcome.value if hasattr(result.outcome, "value") else str(result.outcome)
+            source_val = "chat" if result.reason == "chat" else "action"
+            response.say(
+                result.reply,
+                outcome=outcome_val,
+                source=source_val,
+                reason=result.reason,
+                wait=False,
+            )
         if result.reason == "internal_error":   # let the red ERROR state fade away
             QTimer.singleShot(
                 2000,
@@ -90,7 +108,7 @@ def run_app() -> int:
         clean_norm = " ".join((raw_text or "").lower().split()).strip(" .,!?")
         if clean_norm in ("stop", "cancel", "eva stop", "eva cancel", "hey eva stop", "hey eva cancel"):
             core_runner.cancel()
-            speaker.stop()
+            response.stop()
         request = understand(raw_text, source, confidence, force_command=force_command)
         if request is None:
             window.show_understood("Nothing to do.")
@@ -109,7 +127,7 @@ def run_app() -> int:
 
     # Voice: hotkey -> record -> speech-to-text -> same handler as typed text.
     voice_settings = VoiceSettings()
-    voice = VoiceInputService(states, voice_settings, speaker=speaker)
+    voice = VoiceInputService(states, voice_settings, speaker=speaker, response=response)
 
     def on_voice_text(text: str, conf: float | None = None) -> None:
         if is_wake_only(text):

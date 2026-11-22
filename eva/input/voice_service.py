@@ -22,7 +22,9 @@ from eva.input.wake_ack import WakeAckFlow
 from eva.ui.state_manager import StateManager
 
 if TYPE_CHECKING:
+    from eva.audio.earcons import Earcons
     from eva.response.speaker import Speaker
+    from eva.response.engine import ResponseEngine
 
 log = get_logger("eva.voice")
 
@@ -78,11 +80,15 @@ class VoiceInputService(QObject):
 
     def __init__(self, states: StateManager, settings: VoiceSettings,
                  speaker: Speaker | None = None,
+                 response: ResponseEngine | None = None,
+                 earcons: Earcons | None = None,
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._states = states
         self._settings = settings
         self._speaker = speaker
+        self._response = response
+        self._earcons = earcons
         self._stt = SpeechToText(settings)
         self._hotkey = HotkeyListener(settings.hotkey, self)
         self._hotkey.pressed.connect(self._on_hotkey, Qt.ConnectionType.QueuedConnection)
@@ -132,7 +138,9 @@ class VoiceInputService(QObject):
         self._last_press = now
 
         self._ack.cancel()               # BEFORE stopping her voice, or "finished" would start a second recording
-        if self._speaker is not None:
+        if self._response is not None:
+            self._response.stop()
+        elif self._speaker is not None:
             self._speaker.stop()
 
         if self._phase == "idle":
@@ -158,6 +166,11 @@ class VoiceInputService(QObject):
         self._ack.speech_ended()
 
     def _speak_ack(self, text: str) -> bool:
+        if self._earcons is not None:
+            self._earcons.play("wake")
+        if self._response is not None:
+            res = self._response.say(text, source="system", wait=False)
+            return res.skipped is None
         return self._speaker is not None and self._speaker.speak(text)
 
     def _start_followup(self) -> None:
