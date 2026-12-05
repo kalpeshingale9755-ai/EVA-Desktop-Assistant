@@ -47,7 +47,8 @@ class Brain:
             self._history.end_session()
 
     def think(self, text: str, mode: str = "COMMAND_MODE", history=None,
-              current_text: Optional[str] = None) -> BrainResult:
+              current_text: Optional[str] = None,
+              plan=None, personality=None) -> BrainResult:
         text = (text or "").strip()[: self.settings.max_input_chars]
         if not text:
             return BrainResult(BrainStatus.REJECTED, reply=_SAY[BrainStatus.REJECTED], detail="empty input")
@@ -59,11 +60,14 @@ class Brain:
                 self._gateway = make_gateway(self.settings)
             active_history = history if history is not None else self._history
             user_msg = ((current_text if current_text is not None else text) or "").strip()[: self.settings.max_input_chars] or text
+            if plan is None and personality is not None:
+                plan = personality.prepare(user_msg, mode)
             system_prompt, messages = with_history(
                 build_system_prompt(self.specs, mode),
                 user_msg,
                 active_history,
                 logger=log,
+                plan=plan,
             )
             raw = self._gateway.generate(system_prompt, messages)
             kind, reply, proposal = interpret(raw, self.specs, self.settings.min_confidence)
@@ -90,4 +94,5 @@ class Brain:
     @staticmethod
     def _fail(status: BrainStatus, detail: str) -> BrainResult:
         log.warning("brain %s: %s", status.value, detail)
-        return BrainResult(status, kind="unknown", reply=_SAY[status], detail=detail)
+        reply = _SAY.get(status, "My language brain is not available right now.")
+        return BrainResult(status, kind="unknown", reply=reply, detail=detail)

@@ -21,3 +21,4 @@ class RequestObject:
     confidence: float | None = None  # speech-to-text confidence (None for typed text)
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     created_at: datetime = field(default_factory=datetime.now)
+    offline: bool = False

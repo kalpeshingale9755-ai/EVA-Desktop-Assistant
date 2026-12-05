@@ -28,8 +28,24 @@ def with_history(
     current_text: str,
     history=None,
     logger=None,
+    plan=None,
 ) -> Tuple[str, List[Message]]:
-    """Attach session history (converted to gateway roles) and context-only rule."""
+    """Attach session history (converted to gateway roles) or personality plan."""
+    if plan is not None:
+        prompt = system_prompt
+        persona_block = getattr(plan, "persona_block", "")
+        if persona_block:
+            prompt = f"{prompt}\n\n{persona_block}" if prompt else persona_block
+
+        context_text = getattr(plan, "context_text", "")
+        if context_text:
+            from eva.memory.session_history import with_note
+            prompt = with_note(prompt)
+            combined_user = f"{context_text}\n\n{current_text}" if current_text else context_text
+        else:
+            combined_user = current_text
+        return prompt, [("user", combined_user)]
+
     if history is None:
         return system_prompt, [("user", current_text)]
     from eva.memory.session_history import with_note

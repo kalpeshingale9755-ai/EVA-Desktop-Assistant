@@ -155,6 +155,10 @@ class CoreResult:
     reason: str                   # short code, for logs and tests
     capability: str | None = None
     seconds: float = 0.0
+    display: str | None = None
+    remaining: str = ""
+    spoken: str | None = None
+    plan: object | None = None
 
 
 def run_with_timeout(fn: Callable[[], object], timeout: float):
@@ -227,6 +231,9 @@ class EvaCore:
         history: SessionHistory | None = None,
         habits: HabitTracker | None = None,
         habit_assistant: HabitAssistant | None = None,
+        personality=None,
+        reminders=None,
+        proactive=None,
     ) -> None:
         self.registry = registry if registry is not None else CapabilityRegistry()
         self.settings = settings or CoreSettings()
@@ -276,6 +283,136 @@ class EvaCore:
             self.memory_chat = MemoryChat(chat_store, generate=chat_gen)
         else:
             self.memory_chat = memory_chat
+
+        if hasattr(personality, "prepare"):
+            self.personality = personality
+        elif personality is True:
+            self.personality = self._make_default_personality()
+        else:
+            self.personality = None
+
+        self.reminders = reminders
+        self.proactive = proactive
+
+    def _make_default_personality(self):
+        from eva.personality import PersonalityEngine
+        return PersonalityEngine(
+            session_turns=lambda limit: [
+                (m["role"], m["content"]) for m in (self.history.messages() if self.history else [])
+            ],
+            recall=lambda q, limit: (
+                [item.statement for _, item in self.memory.store.find(q, limit=limit)]
+                if getattr(self, "memory", None) and getattr(self.memory, "store", None)
+                else []
+            ),
+            habits=lambda limit: (
+                [h.sentence() for h in self.habits.habits()[:limit]]
+                if getattr(self, "habits", None) and hasattr(self.habits, "habits")
+                else []
+            ),
+        )
+
+    def _init_default_proactive(self) -> None:
+        from eva.proactive import ProactiveSpeaker, AttentionState
+        def get_state():
+            return AttentionState(mode="command")
+        self.proactive = ProactiveSpeaker(
+            get_state=get_state,
+            speak=lambda text: None,
+        )
+
+    def _init_default_reminders(self) -> None:
+        from eva.proactive import ReminderStore, ReminderService
+        if self.proactive is None:
+            self._init_default_proactive()
+        try:
+            from eva.memory.long_term import default_path
+            path = str(default_path().parent / "reminders.json")
+        except Exception:
+            path = "EVA/data/reminders.json"
+        store = ReminderStore(path)
+        self.reminders = ReminderService(store, self.proactive)
+        self.proactive._on_delivery = self.reminders.handle_delivery
+
+    def notify_task_done(self, task_id: str, text: str = "") -> None:
+        if self.proactive is not None:
+            from eva.proactive import SpeakRequest, Priority, messages
+            self.proactive.submit(SpeakRequest(
+                key=f"task:{task_id}",
+                texts=messages.all_langs(lambda l: messages.task_done(text, l)),
+                priority=Priority.NORMAL,
+            ))
+
+    def notify_task_failed(self, task_id: str, text: str = "") -> None:
+        if self.proactive is not None:
+            from eva.proactive import SpeakRequest, Priority, messages
+            self.proactive.submit(SpeakRequest(
+                key=f"task:{task_id}",
+                texts=messages.all_langs(lambda l: messages.task_failed(text, l)),
+                priority=Priority.NORMAL,
+            ))
+
+    def _handle_proactive_commands(self, request: RequestObject) -> CoreResult | None:
+        from eva.proactive import parse_reminder, parse_cancel_reminders, parse_dnd, messages
+
+        lang = "english"
+        if getattr(self, "personality", None) and hasattr(self.personality, "language"):
+            try:
+                lang = getattr(self.personality.language.current, "value", str(self.personality.language.current))
+            except Exception:
+                lang = "english"
+
+        # 1. parse_reminder (timer or reminder)
+        parsed = parse_reminder(request.clean_text)
+        if parsed is not None:
+            if self.reminders is None:
+                self._init_default_reminders()
+            try:
+                item = self.reminders.add_from_parsed(parsed)
+            except ValueError:
+                msg = messages.reminder_too_far(lang)
+                return self._result(request, TaskOutcome.FAILED, "reminder_too_far", msg, capability="set_reminder")
+            except OSError:
+                msg = messages.reminder_failed(lang)
+                return self._result(request, TaskOutcome.FAILED, "reminder_failed", msg, capability="set_reminder")
+            else:
+                store_items = self.reminders.store.list() if hasattr(self.reminders, "store") else [item]
+                saved = any(getattr(i, "id", None) == item.id for i in store_items)
+                if not saved:
+                    msg = messages.reminder_failed(lang)
+                    return self._result(request, TaskOutcome.FAILED, "reminder_failed", msg, capability="set_reminder")
+
+                if parsed.kind == "timer":
+                    msg = messages.timer_set(parsed.delay_seconds, lang)
+                else:
+                    when = messages.when_phrase(parsed.absolute, parsed.delay_seconds, parsed.clock_label, lang)
+                    msg = messages.reminder_set(parsed.text, when, lang)
+                return self._result(request, TaskOutcome.SUCCESS, "ok", msg, capability="set_reminder")
+
+        # 2. cancel_reminders ("reminder", "timer", "all")
+        cancel = parse_cancel_reminders(request.clean_text)
+        if cancel is not None:
+            if self.reminders is None:
+                self._init_default_reminders()
+            target_kind = None if cancel == "all" else cancel
+            n = self.reminders.cancel(target_kind)
+            msg = messages.reminders_cancelled(n, lang)
+            return self._result(request, TaskOutcome.SUCCESS, "ok", msg, capability="cancel_reminders")
+
+        # 3. do_not_disturb (DndCommand)
+        dnd = parse_dnd(request.clean_text)
+        if dnd is not None:
+            if self.proactive is None:
+                self._init_default_proactive()
+            if dnd.action == "on":
+                secs = self.proactive.set_dnd(dnd.seconds)
+                msg = messages.dnd_on(secs, lang)
+            else:
+                self.proactive.clear_dnd()
+                msg = messages.dnd_off(lang)
+            return self._result(request, TaskOutcome.SUCCESS, "ok", msg, capability="do_not_disturb")
+
+        return None
 
     def end_session(self) -> None:
         self.history.end_session()
@@ -359,7 +496,15 @@ class EvaCore:
             log.info("Follow-up %r -> %r", request.clean_text, rewritten)
             request = dataclasses.replace(request, clean_text=rewritten, mode=Mode.COMMAND_MODE)
 
+        # (b1) proactive commands: reminders, timers, cancel reminders, do not disturb
+        proactive_res = self._handle_proactive_commands(request)
+        if proactive_res is not None:
+            return proactive_res
+
         if request.mode is Mode.CONVERSATION_MODE:
+            if getattr(request, "offline", False):
+                return self._result(request, TaskOutcome.FAILED, "no_internet",
+                                    "There is no internet connection for that request.")
             if self.planner is None and self.brain is None:
                 return self._result(request, TaskOutcome.FAILED, "conversation_not_ready",
                                     f"I heard: {request.clean_text}. I can't chat yet.")
@@ -377,6 +522,7 @@ class EvaCore:
                     mode=Mode.COMMAND_MODE,
                     confidence=request.confidence,
                     request_id=request.request_id,
+                    offline=getattr(request, "offline", False),
                 )
                 return self._run_capability(quick_req, cap, quick_match.args)
             elif any(k in self.registry.names() for k in ("tell_time", "tell_date", "battery_status", "volume_up", "volume_down", "volume_mute", "take_screenshot")):
@@ -386,6 +532,9 @@ class EvaCore:
         # Local understanding, site search first (before web_search):
         hit = parse_site_search(request.clean_text)
         if hit:
+            if getattr(request, "offline", False):
+                return self._result(request, TaskOutcome.FAILED, "no_internet",
+                                    "There is no internet connection for that request.")
             site, query = hit
             cap = self.registry.get("site_search")
             if cap is not None:
@@ -396,6 +545,7 @@ class EvaCore:
                     mode=Mode.COMMAND_MODE,
                     confidence=request.confidence,
                     request_id=request.request_id,
+                    offline=getattr(request, "offline", False),
                 )
                 return self._run_capability(site_req, cap, {"site": site, "query": query})
             elif "open_app" in self.registry.names() and not any(k in self.registry.names() for k in ("open_url", "web_search", "site_search")):
@@ -407,6 +557,9 @@ class EvaCore:
         # so "open youtube" or "search for ..." do not become app searches.
         web_match = parse_web_command(request.clean_text)
         if web_match:
+            if getattr(request, "offline", False):
+                return self._result(request, TaskOutcome.FAILED, "no_internet",
+                                    "There is no internet connection for that request.")
             cap = self.registry.get(web_match.capability)
             if cap is not None:
                 web_req = RequestObject(
@@ -416,6 +569,7 @@ class EvaCore:
                     mode=Mode.COMMAND_MODE,
                     confidence=request.confidence,
                     request_id=request.request_id,
+                    offline=getattr(request, "offline", False),
                 )
                 return self._run_capability(web_req, cap, web_match.args)
             elif "open_app" in self.registry.names() and not any(k in self.registry.names() for k in ("open_url", "web_search")):
@@ -441,6 +595,10 @@ class EvaCore:
         return self._handle_with_llm(request, "COMMAND_MODE", original_text=original_text)
 
     def _run_capability(self, request: RequestObject, capability: Capability, args: dict) -> CoreResult:
+        if getattr(request, "offline", False) and capability.name in ("open_url", "web_search", "site_search"):
+            return self._result(request, TaskOutcome.FAILED, "no_internet",
+                                "There is no internet connection for that request.", capability)
+
         decision = self.gate.check(capability, request)
         if decision is not GateDecision.ALLOW:
             reason = decision.value.lower()
@@ -455,6 +613,9 @@ class EvaCore:
 
     def _handle_with_llm(self, request: RequestObject, mode: str,
                          original_text: str | None = None) -> CoreResult:
+        if getattr(request, "offline", False):
+            return self._result(request, TaskOutcome.FAILED, "no_internet",
+                                "There is no internet connection for that request.")
         if self.planner is not None:
             return self._handle_with_planner(request, mode, original_text=original_text)
         if self.brain is not None:
@@ -471,11 +632,20 @@ class EvaCore:
         if specs:
             self.planner.specs = specs
 
+        plan = None
+        if self.personality is not None:
+            plan = self.personality.prepare(request.clean_text, mode)
+            if plan.warnings:
+                for w in plan.warnings:
+                    log.warning("Personality plan warning: %s", w)
+
         result: PlanResult = self.planner.plan(
             request.clean_text,
             mode=mode,
             history=self.history,
             current_text=original_text,
+            plan=plan,
+            personality=self.personality,
         )
         log.info("Planner result | status=%s | kind=%s | outcome=%s | reply=%r",
                  result.status.value, result.kind, result.task_outcome, result.reply)
@@ -504,15 +674,28 @@ class EvaCore:
                 reply=outcome.message,
                 reason=reason,
                 capability=None,
+                display=outcome.message,
+                spoken=outcome.message,
+                plan=plan,
             )
 
         reply = self._enhance_chat_reply(request.clean_text, result)
+        display = reply
+        spoken = reply
+        remaining = ""
+        if self.personality is not None and plan is not None and reply:
+            shaped = self.personality.shape_reply(reply, plan)
+            spoken = shaped.spoken
+            display = shaped.display
+            remaining = shaped.remaining
+            reply = spoken
+
         outcome = getattr(TaskOutcome, result.task_outcome, TaskOutcome.FAILED)
         if mode == "COMMAND_MODE":
             reason = "no_capability"
         else:
             reason = "chat" if (result.ok and result.kind == "chat") else f"planner_{result.status.value.lower()}"
-        return self._result(request, outcome, reason, reply)
+        return self._result(request, outcome, reason, reply, display=display, remaining=remaining, spoken=spoken, plan=plan)
 
     def _run_plan_step(self, step: PlanStep, record: bool = True, original_text: str | None = None) -> tuple[str, str]:
         capability = self.registry.get(step.capability)
@@ -577,11 +760,20 @@ class EvaCore:
         if specs:
             self.brain.specs = specs
 
+        plan = None
+        if self.personality is not None:
+            plan = self.personality.prepare(request.clean_text, mode)
+            if plan.warnings:
+                for w in plan.warnings:
+                    log.warning("Personality plan warning: %s", w)
+
         result = self.brain.think(
             request.clean_text,
             mode=mode,
             history=self.history,
             current_text=original_text,
+            plan=plan,
+            personality=self.personality,
         )
         log.info("Brain result | status=%s | kind=%s | outcome=%s | reply=%r",
                  result.status.value, result.kind, result.task_outcome, result.reply)
@@ -592,12 +784,22 @@ class EvaCore:
             return self._handle_brain_action(request, result)
 
         reply = self._enhance_chat_reply(request.clean_text, result)
+        display = reply
+        spoken = reply
+        remaining = ""
+        if self.personality is not None and plan is not None and reply:
+            shaped = self.personality.shape_reply(reply, plan)
+            spoken = shaped.spoken
+            display = shaped.display
+            remaining = shaped.remaining
+            reply = spoken
+
         outcome = getattr(TaskOutcome, result.task_outcome, TaskOutcome.FAILED)
         if mode == "COMMAND_MODE":
             reason = "no_capability"
         else:
             reason = "chat" if (result.ok and result.kind == "chat") else f"brain_{result.status.value.lower()}"
-        return self._result(request, outcome, reason, reply)
+        return self._result(request, outcome, reason, reply, display=display, remaining=remaining, spoken=spoken, plan=plan)
 
     def _handle_brain_action(self, request: RequestObject, brain_result: BrainResult) -> CoreResult:
         proposal = brain_result.proposal
@@ -757,9 +959,20 @@ class EvaCore:
 
     @staticmethod
     def _result(request: RequestObject, outcome: TaskOutcome, reason: str, reply: str,
-                capability: Capability | None = None) -> CoreResult:
-        return CoreResult(request.request_id, outcome, reply, reason,
-                          capability.name if capability else None)
+                capability: Capability | str | None = None,
+                display: str | None = None,
+                remaining: str = "",
+                spoken: str | None = None,
+                plan: object | None = None) -> CoreResult:
+        cap_name = getattr(capability, "name", capability) if capability else None
+        return CoreResult(
+            request.request_id, outcome, reply, reason,
+            cap_name,
+            display=display if display is not None else reply,
+            remaining=remaining,
+            spoken=spoken if spoken is not None else reply,
+            plan=plan,
+        )
 
     def _set_state(self, state: InterfaceState) -> None:
         if self._on_state is None:

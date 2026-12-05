@@ -32,7 +32,7 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(WINDOW_STYLE)
         self.setWindowIcon(make_state_icon(states.state))
 
-        self.hud = HudWindow(self)
+        self.hud = HudWindow(self, config=config)
         self.setCentralWidget(self.hud)
 
         # Wire input submitted signal

@@ -84,8 +84,10 @@ class VoiceInputService(QObject):
         self._settings = settings
         self._speaker = speaker
         self._stt = SpeechToText(settings)
-        self._hotkey = HotkeyListener(settings.hotkey, self)
-        self._hotkey.pressed.connect(self._on_hotkey, Qt.ConnectionType.QueuedConnection)
+        hotkey_combo = getattr(settings, "hotkey", None)
+        self._hotkey = HotkeyListener(hotkey_combo, self) if hotkey_combo else None
+        if self._hotkey:
+            self._hotkey.pressed.connect(self._on_hotkey, Qt.ConnectionType.QueuedConnection)
 
         self._phase = "idle"           # idle | listening | processing
         self._cancel = threading.Event()
@@ -106,14 +108,15 @@ class VoiceInputService(QObject):
     # ---- start / stop ----------------------------------------------------
     def start(self) -> bool:
         """Start the hotkey. Returns False if voice input cannot work."""
-        ok = self._hotkey.start()
+        ok = self._hotkey.start() if self._hotkey else True
         if ok and self._settings.preload_model and self._stt.needs_preload:
             threading.Thread(target=self._preload, name="eva-stt-preload", daemon=True).start()
         return ok
 
     def shutdown(self) -> None:
         self._ack.cancel()
-        self._hotkey.stop()
+        if self._hotkey:
+            self._hotkey.stop()
         self._cancel.set()
         for job in list(self._jobs):
             job.wait(3000)

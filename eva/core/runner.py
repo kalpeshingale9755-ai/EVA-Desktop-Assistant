@@ -26,9 +26,16 @@ class CoreRunner(QObject):
 
     def __init__(self, registry: CapabilityRegistry | None = None,
                  settings: CoreSettings | None = None,
-                 parent: QObject | None = None) -> None:
+                 parent: QObject | None = None,
+                 personality=None,
+                 reminders=None,
+                 proactive=None) -> None:
         super().__init__(parent)
-        self.core = EvaCore(registry, settings, on_state=self.state_changed.emit)
+        use_personality = personality if personality is not None else True
+        self.core = EvaCore(registry, settings, on_state=self.state_changed.emit,
+                            personality=use_personality,
+                            reminders=reminders,
+                            proactive=proactive)
         self._queue: "queue.Queue[object]" = queue.Queue()
         self._thread = threading.Thread(target=self._work, name="eva-core", daemon=True)
         self._thread.start()

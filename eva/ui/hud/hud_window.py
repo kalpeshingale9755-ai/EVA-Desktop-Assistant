@@ -20,8 +20,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from eva.common.config import Config, load_config
+from eva.common.logging_setup import get_logger
 from eva.ui.orb import OrbWidget
 from eva.ui.orb_voice_bridge import OrbVoiceBridge
+
+log = get_logger("eva.hud")
 
 from . import theme as T
 from .panels import ActivityPanel, InputBar, LastTaskPanel, StatusPanel, SystemPanel, TranscriptPanel
@@ -47,11 +51,12 @@ STATE_LABELS = {
 class HudWindow(QWidget):
     submitted = Signal(str)  # text typed in the input bar
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, config: Config | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("EVA")
         self.setMinimumSize(1000, 640)
         self.resize(1280, 760)
+        self.config = config or load_config()
 
         self.system = SystemPanel()
         self.status = StatusPanel()
@@ -59,7 +64,18 @@ class HudWindow(QWidget):
         self.transcript = TranscriptPanel()
         self.activity = ActivityPanel()
         self.input_bar = InputBar()
-        self.orb = OrbWidget(transparent=ORB_TRANSPARENT)
+
+        use_character = bool(getattr(self.config, "use_3d_character", True))
+        if use_character:
+            try:
+                from eva.ui.character_view import CharacterView
+                self.orb = CharacterView(self)
+            except Exception as exc:
+                log.warning("Could not load CharacterView, falling back to OrbWidget: %s", exc)
+                self.orb = OrbWidget(self, transparent=ORB_TRANSPARENT)
+        else:
+            self.orb = OrbWidget(self, transparent=ORB_TRANSPARENT)
+
         self.orb.setMinimumSize(300, 300)
         self.voice_bridge = OrbVoiceBridge(self.orb, self)
 
@@ -108,16 +124,23 @@ class HudWindow(QWidget):
     def set_state(self, state) -> None:
         """BACKGROUND / WAKING / LISTENING / PROCESSING / EXECUTING / RESPONDING / ERROR (name or enum)."""
         key = str(getattr(state, "name", state)).upper()
+        if hasattr(self, "_current_state") and self._current_state == key:
+            return
+        self._current_state = key
         text = STATE_LABELS.get(key, key)
         color = T.RED if key == "ERROR" else T.ACCENT
         self.state_label.setText(text)
         self.state_label.setStyleSheet("color:%s;background:transparent;" % T.hexcolor(color))
         self.status.set_value("STATE", text, color)
+        if hasattr(self.orb, "set_state"):
+            self.orb.set_state(key)
 
     def set_mode(self, mode) -> None:
         """COMMAND_MODE or CONVERSATION_MODE (name or enum)."""
         key = str(getattr(mode, "name", mode)).upper()
         self.status.set_value("MODE", key.replace("_", " "))
+        if hasattr(self.orb, "set_mode"):
+            self.orb.set_mode("conversation" if "CONV" in key else "command")
 
     def add_transcript(self, role: str, text: str) -> None:
         """role: 'user' for what you said, 'eva' for what EVA answered."""
@@ -144,6 +167,20 @@ class HudWindow(QWidget):
 
     def set_voice_level(self, level: float | None) -> None:
         self.orb.set_voice_level(level)
+
+    def poke(self) -> None:
+        """Resets character sleep timer."""
+        if hasattr(self.orb, "poke"):
+            self.orb.poke()
+
+    def sleep_now(self) -> None:
+        """Puts character to sleep immediately."""
+        if hasattr(self.orb, "sleep_now"):
+            self.orb.sleep_now()
+
+    def raise_hand(self) -> None:
+        if hasattr(self.orb, "raise_hand"):
+            self.orb.raise_hand()
 
     # ------------------------------------------------------------- painting
     def paintEvent(self, event) -> None:

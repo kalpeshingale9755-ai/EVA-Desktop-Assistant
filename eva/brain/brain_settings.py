@@ -41,7 +41,7 @@ class BrainSettings:
     provider: str = "gemini"
     # Model names change over time. Check Google AI Studio for a current free Flash/Flash-Lite
     # model and set EVA_LLM_MODEL in .env if this one stops working.
-    model: str = "gemini-2.5-flash-lite"
+    model: str = "gemini-3.5-flash-lite"
     api_key: str = ""
     base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     timeout_seconds: float = 10.0

@@ -298,7 +298,7 @@ class InputBar(QFrame):
         self.edit.setStyleSheet(
             "QLineEdit{background:transparent;border:none;color:%s;selection-background-color:#0a6a70;}" % T.hexcolor(T.TEXT)
         )
-        self.edit.setPlaceholderText("Type, or press Ctrl+Alt+E to talk\u2026  (Enter to send)")
+        self.edit.setPlaceholderText("Type, or say 'EVA' to talk\u2026  (Enter to send)")
         self.edit.returnPressed.connect(self._send)
         lay.addWidget(self.edit, 1)
 

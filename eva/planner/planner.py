@@ -53,7 +53,8 @@ class Planner:
             self._history.end_session()
 
     def plan(self, text: str, mode: str = "COMMAND_MODE", history=None,
-             current_text: Optional[str] = None) -> PlanResult:
+             current_text: Optional[str] = None,
+             plan=None, personality=None) -> PlanResult:
         text = (text or "").strip()[: self.settings.max_input_chars]
         if not text:
             return self._fail(BrainStatus.REJECTED, "empty input")
@@ -64,11 +65,14 @@ class Planner:
                 self._gateway = make_gateway(self.settings)
             active_history = history if history is not None else self._history
             user_msg = ((current_text if current_text is not None else text) or "").strip()[: self.settings.max_input_chars] or text
+            if plan is None and personality is not None:
+                plan = personality.prepare(user_msg, mode)
             system_prompt, messages = with_history(
                 build_plan_prompt(self.specs, mode, self.plan_settings.max_steps),
                 user_msg,
                 active_history,
                 logger=log,
+                plan=plan,
             )
             raw = self._gateway.generate(system_prompt, messages)
             kind, reply, steps, needs_conf = interpret_plan(
@@ -96,4 +100,11 @@ class Planner:
     @staticmethod
     def _fail(status: BrainStatus, detail: str) -> PlanResult:
         log.warning("planner %s: %s", status.value, detail)
-        return PlanResult(status, kind="unknown", reply=_SAY[status], detail=detail)
+        detail_low = (detail or "").lower()
+        if status == BrainStatus.TIMEOUT or "timeout" in detail_low or "timed out" in detail_low or "no internet" in detail_low or "cannot reach" in detail_low:
+            reply = "Sorry, I can't reach my brain right now."
+        elif "model not found" in detail_low or "rejected request" in detail_low or "404" in detail_low or "400" in detail_low or "403" in detail_low:
+            reply = "Sorry, my brain has a problem. Please check the settings."
+        else:
+            reply = _SAY.get(status, "Sorry, I can't reach my brain right now.")
+        return PlanResult(status, kind="unknown", reply=reply, detail=detail)

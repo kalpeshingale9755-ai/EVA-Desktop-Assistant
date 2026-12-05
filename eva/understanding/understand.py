@@ -37,6 +37,7 @@ def understand(
     source: InputSource,
     confidence: float | None = None,
     force_command: bool = False,
+    offline: bool = False,
 ) -> RequestObject | None:
     """Return a RequestObject, or None if there is nothing to act on.
 
@@ -63,4 +64,5 @@ def understand(
         source=source,
         mode=mode,
         confidence=confidence,
+        offline=offline,
     )
