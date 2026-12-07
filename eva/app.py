@@ -175,6 +175,12 @@ def run_app() -> int:
     core_runner.core.reminders = reminders
     core_runner.core.proactive = proactive
 
+    # Stage 5: Gmail notifications (off unless EVA_MAIL_ENABLED=true and Gmail is authorized)
+    from eva.mail.runtime import start_mail_monitor
+    mail_monitor = start_mail_monitor(proactive)
+    if mail_monitor is not None:
+        app.aboutToQuit.connect(mail_monitor.stop)
+
     # Stage 12b: keep remaining text if reply was shortened
     last_remaining = [""]
     last_was_error = [False]

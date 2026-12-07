@@ -415,7 +415,8 @@ class CoreIntegrationTests(Tmp):
                                       file_settings=settings_for(self.base), refresh_apps=False)
         self.assertEqual(reg.names(), ["open_app", "open_file", "close_app", "open_url", "web_search",
                                        "site_search", "tell_time", "tell_date", "battery_status",
-                                       "volume_up", "volume_down", "volume_mute", "take_screenshot"])
+                                       "volume_up", "volume_down", "volume_mute", "take_screenshot",
+                                       "email_check", "email_read", "email_find"])
         file_cap = [c for c in reg._capabilities if c.name == "open_file"][0]
         file_cap._index.refresh()
         for phrase, expected in [("open notepad", ["open_app"]), ("close notepad", ["close_app"]),

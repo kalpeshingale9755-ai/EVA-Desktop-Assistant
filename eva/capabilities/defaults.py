@@ -4,6 +4,7 @@ from __future__ import annotations
 from eva.capabilities.app_index import AppIndex
 from eva.capabilities.app_settings import AppSettings
 from eva.capabilities.close_app import CloseAppCapability
+from eva.capabilities.email_capability import register_email_capabilities
 from eva.capabilities.file_index import FileIndex
 from eva.capabilities.file_settings import FileSettings
 from eva.capabilities.open_app import OpenAppCapability
@@ -39,4 +40,5 @@ def register_default_capabilities(registry: CapabilityRegistry, probe=None,
     registry.register(WebSearchCapability())
     registry.register(SiteSearchCapability())
     register_quick_capabilities(registry)
+    register_email_capabilities(registry)
     return index

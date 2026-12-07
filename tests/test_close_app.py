@@ -309,7 +309,8 @@ class CoreIntegrationTests(unittest.TestCase):
                                       refresh_apps=False)
         self.assertEqual(reg.names(), ["open_app", "open_file", "close_app", "open_url", "web_search",
                                        "site_search", "tell_time", "tell_date", "battery_status",
-                                       "volume_up", "volume_down", "volume_mute", "take_screenshot"])
+                                       "volume_up", "volume_down", "volume_mute", "take_screenshot",
+                                       "email_check", "email_read", "email_find"])
         for phrase, expected in [("close notepad", "close_app"), ("close spotify", "close_app"),
                                  ("close this", "close_app"), ("what time is it", "tell_time")]:
             found = [c.name for c, _ in reg.find(req(phrase))]

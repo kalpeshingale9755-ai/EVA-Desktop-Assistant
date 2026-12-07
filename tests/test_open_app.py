@@ -384,7 +384,8 @@ class CoreIntegrationTests(unittest.TestCase):
                                               refresh_apps=False)
         self.assertEqual(reg.names(), ["open_app", "open_file", "close_app", "open_url", "web_search",
                                        "site_search", "tell_time", "tell_date", "battery_status",
-                                       "volume_up", "volume_down", "volume_mute", "take_screenshot"])
+                                       "volume_up", "volume_down", "volume_mute", "take_screenshot",
+                                       "email_check", "email_read", "email_find"])
         self.assertFalse(index.has_system_apps)          # nothing was read, no thread started
 
 
